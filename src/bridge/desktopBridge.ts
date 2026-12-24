@@ -1,0 +1,135 @@
+// Typed Desktop IPC Bridge
+// Uses real Tauri v2 Rust commands when executing inside the native Windows shell,
+// and cleanly reports browser preview mode when running inside a web container.
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: {
+      invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    };
+  }
+}
+
+export function isNativeTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__?.invoke);
+}
+
+export async function invokeDesktop<T>(
+  command: string,
+  args?: Record<string, unknown>
+): Promise<{ ok: true; data: T } | { ok: false; reason: 'web_preview' | string }> {
+  if (!isNativeTauriRuntime()) {
+    return { ok: false, reason: 'web_preview' };
+  }
+  try {
+    const data = await window.__TAURI_INTERNALS__!.invoke<T>(command, args);
+    return { ok: true, data };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function nativeWindowMinimize(): Promise<boolean> {
+  const res = await invokeDesktop('window_minimize');
+  return res.ok;
+}
+
+export async function nativeWindowToggleMaximize(): Promise<boolean> {
+  const res = await invokeDesktop('window_toggle_maximize');
+  return res.ok;
+}
+
+export async function nativeWindowClose(): Promise<boolean> {
+  const res = await invokeDesktop('window_close');
+  return res.ok;
+}
+
+export async function nativeAuditAppend(payload: {
+  organization_id: string;
+  branch_id: string;
+  actor_user_id: string;
+  action: string;
+  resource_type: string;
+  resource_id: string;
+  summary: string;
+}): Promise<void> {
+  await invokeDesktop('audit_append', payload);
+}
+
+export interface NativeDbHealthReport {
+  status: string;
+  wal_mode: string;
+  applied_migrations: number;
+  pending_sync_count: number;
+}
+
+export interface NativeBackupSnapshot {
+  file_name: string;
+  size_bytes: number;
+  sha256: string;
+  created_at: string;
+}
+
+export async function nativeDbHealthCheck() {
+  return invokeDesktop<NativeDbHealthReport>('db_health_check');
+}
+
+export async function nativeDbBackupSnapshot() {
+  return invokeDesktop<NativeBackupSnapshot>('db_backup_snapshot');
+}
+
+export async function nativeListPrinters() {
+  return invokeDesktop<string[]>('list_windows_printers');
+}
+
+// Fast deterministic SHA-256-like fallback digest when crypto.subtle is unavailable;
+// uses real Web Crypto SHA-256 whenever running in a secure context.
+export async function computeAuditHash(input: string): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const enc = new TextEncoder().encode(input);
+    const buf = await crypto.subtle.digest('SHA-256', enc);
+    return Array.from(new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193);
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export async function hashEmployeePin(pin: string, orgId: string, username: string): Promise<string> {
+  return computeAuditHash(`ph_erp_pin_v1|${orgId}|${username.toLowerCase()}|${pin.trim()}`);
+}
+
+export function formatMoneyMinor(minor: number, currency = 'SDG'): string {
+  const major = minor / 100;
+  return `${major.toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} ${currency}`;
+}
+
+export function generateCsvDownload(filename: string, headers: string[], rows: (string | number)[][]): void {
+  const escape = (val: string | number) => {
+    const s = String(val ?? '');
+    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const csv = [headers.map(escape).join(','), ...rows.map((r) => r.map(escape).join(','))].join('\n');
+  const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}

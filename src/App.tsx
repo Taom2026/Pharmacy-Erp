@@ -1,0 +1,522 @@
+import { useEffect, useState } from 'react';
+import {
+  nativeWindowClose,
+  nativeWindowMinimize,
+  nativeWindowToggleMaximize,
+} from './bridge/desktopBridge';
+import { BrandingCustomizerModal } from './components/BrandingCustomizerModal';
+import { CommandPalette } from './components/CommandPalette';
+import { DesktopHeader, HeaderAlertItem } from './components/DesktopHeader';
+import { DesktopSidebar } from './components/DesktopSidebar';
+import { DesktopStatusBar } from './components/DesktopStatusBar';
+import { LoginScreen } from './components/LoginScreen';
+import { PharmacyEmblem, TitleBar } from './components/TitleBar';
+import {
+  DashboardView,
+  InventoryView,
+  PosSalesView,
+  ProductsView,
+} from './components/erp/CoreOpsViews';
+import {
+  AccountingView,
+  BanksView,
+  BranchesView,
+  CashboxesView,
+  CustomersView,
+  EmployeesView,
+  OrganizationsView,
+  PrescriptionsView,
+  PurchasingView,
+  SuppliersView,
+} from './components/erp/FinanceAdminViews';
+import {
+  AuditLogsView,
+  ReportsView,
+  SettingsView,
+} from './components/erp/SystemOpsViews';
+import { ArchitectureView, DatabaseView, InspectionView } from './components/views/CoreSpecViews';
+import { ERP_MODULES } from './data/architectureData';
+import { translations } from './data/translations';
+import {
+  applyBrandingAccent,
+  loadBranding,
+  PharmacyBranding,
+  resolveBrandName,
+  saveBranding,
+} from './store/brandingStore';
+import { loadErpState, saveErpState } from './store/erpStore';
+import { ErpModuleId, ErpState, Language, RoleId, Theme } from './types/erp';
+
+const PREFS_KEY = 'pharmacy_erp_prefs_v1';
+
+interface Session {
+  orgId: string;
+  branchId: string;
+  userId: string;
+  username: string;
+  fullName: string;
+  roleId: RoleId;
+}
+
+export default function App() {
+  const [language, setLanguage] = useState<Language>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}').language === 'en' ? 'en' : 'ar';
+    } catch {
+      return 'ar';
+    }
+  });
+  const [theme, setTheme] = useState<Theme>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}').theme === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return Boolean(JSON.parse(localStorage.getItem(PREFS_KEY) || '{}').sidebarCollapsed);
+    } catch {
+      return false;
+    }
+  });
+
+  const [erpState, setErpState] = useState<ErpState>(() => loadErpState());
+  const [session, setSession] = useState<Session | null>(() => {
+    try {
+      const saved = localStorage.getItem('pharmacy_erp_session_v1');
+      return saved ? (JSON.parse(saved) as Session) : null;
+    } catch {
+      return null;
+    }
+  });
+
+  const [isOnline, setIsOnline] = useState(true);
+  const [branding, setBranding] = useState<PharmacyBranding>(() => loadBranding());
+  const [showBrandingModal, setShowBrandingModal] = useState(false);
+  const [activeModule, setActiveModule] = useState<ErpModuleId>('dashboard');
+  const [showDocsModal, setShowDocsModal] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [docsTab, setDocsTab] = useState<'inspection' | 'architecture' | 'database'>('architecture');
+  const [isMaximized, setIsMaximized] = useState(true);
+  const [isMinimized, setIsMinimized] = useState(false);
+  const [showCloseNotice, setShowCloseNotice] = useState(false);
+
+  const t = translations[language];
+  const isAr = language === 'ar';
+
+  useEffect(() => {
+    const html = document.documentElement;
+    html.lang = language;
+    html.dir = isAr ? 'rtl' : 'ltr';
+    html.classList.toggle('dark', theme === 'dark');
+    applyBrandingAccent(branding.accentPreset, theme);
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ language, theme, sidebarCollapsed }));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [language, theme, sidebarCollapsed, isAr, branding.accentPreset]);
+
+  const handleUpdateBranding = (next: PharmacyBranding) => {
+    setBranding(next);
+    saveBranding(next);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowCloseNotice(false);
+        setShowDocsModal(false);
+        setShowBrandingModal(false);
+        setCommandPaletteOpen(false);
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarCollapsed((prev) => !prev);
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') {
+        e.preventDefault();
+        setLanguage((prev) => (prev === 'ar' ? 'en' : 'ar'));
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const handleUpdateState = (next: ErpState) => {
+    setErpState(next);
+    saveErpState(next);
+  };
+
+  const handleLogin = (newSession: Session) => {
+    setSession(newSession);
+    setActiveModule('dashboard');
+    try {
+      localStorage.setItem('pharmacy_erp_session_v1', JSON.stringify(newSession));
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  const handleLogout = () => {
+    setSession(null);
+    try {
+      localStorage.removeItem('pharmacy_erp_session_v1');
+    } catch {
+      // Ignore storage errors
+    }
+  };
+
+  useEffect(() => {
+    if (!session) return;
+    const emp = erpState.employees.find(
+      (e) => e.id === session.userId && e.orgId === session.orgId
+    );
+    if (!emp || !emp.isActive) {
+      setSession(null);
+      try {
+        localStorage.removeItem('pharmacy_erp_session_v1');
+      } catch {
+        // Ignore storage errors
+      }
+    }
+  }, [session, erpState.employees]);
+
+  const handleMinimize = async () => {
+    const handled = await nativeWindowMinimize();
+    if (!handled) setIsMinimized(true);
+  };
+
+  const handleToggleMaximize = async () => {
+    const handled = await nativeWindowToggleMaximize();
+    if (!handled) setIsMaximized((prev) => !prev);
+  };
+
+  const handleClose = async () => {
+    const handled = await nativeWindowClose();
+    if (!handled) setShowCloseNotice(true);
+  };
+
+  if (!session) {
+    return (
+      <LoginScreen
+        state={erpState}
+        language={language}
+        theme={theme}
+        isOnline={isOnline}
+        branding={branding}
+        onUpdateBranding={handleUpdateBranding}
+        onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
+        onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
+        onToggleOnline={() => setIsOnline((p) => !p)}
+        onLogin={handleLogin}
+      />
+    );
+  }
+
+  const org = erpState.organizations.find((o) => o.id === session.orgId) ?? erpState.organizations[0];
+  const orgBranches = erpState.branches.filter((b) => b.orgId === org.id);
+  const activeBranch = orgBranches.find((b) => b.id === session.branchId) ?? orgBranches[0];
+  const pendingSyncCount = erpState.outbox.filter(
+    (e) => e.orgId === org.id && (e.status === 'pending' || e.status === 'retry_wait')
+  ).length;
+  const authorizedModules = ERP_MODULES.filter((m) => m.permissions[session.roleId] !== 'None');
+  const isModuleAuthorized = authorizedModules.some((m) => m.id === activeModule);
+  const effectiveModule = isModuleAuthorized ? activeModule : (authorizedModules[0]?.id ?? 'dashboard');
+  const activeModuleTitle =
+    ERP_MODULES.find((m) => m.id === effectiveModule)?.label[language] ?? effectiveModule;
+
+  const canGo = (mod: ErpModuleId) => authorizedModules.some((m) => m.id === mod);
+  const todayMidnight = new Date().setHours(0, 0, 0, 0);
+  const headerAlerts: HeaderAlertItem[] = [];
+  const activeBranchBatches = erpState.batches.filter(
+    (b) => b.orgId === org.id && b.branchId === activeBranch.id && b.qty > 0
+  );
+  if (canGo('inventory')) {
+    for (const bat of activeBranchBatches) {
+      const expMs = new Date(`${bat.expiryDate}T00:00:00`).getTime();
+      const left = Math.round((expMs - todayMidnight) / 86_400_000);
+      if (left <= 90) {
+        const prod = erpState.products.find((p) => p.id === bat.productId);
+        headerAlerts.push({
+          id: `exp-${bat.id}`,
+          severity: left < 0 ? 'danger' : 'warning',
+          title: left < 0
+            ? (isAr ? `منتهي الصلاحية: ${prod?.tradeNameAr ?? bat.productId}` : `Expired: ${prod?.tradeNameEn ?? bat.productId}`)
+            : (isAr ? `قريب الانتهاء: ${prod?.tradeNameAr ?? bat.productId}` : `Expiring soon: ${prod?.tradeNameEn ?? bat.productId}`),
+          meta: `${bat.lotNumber} · ${bat.expiryDate} (${left}d)`,
+          targetModule: 'inventory',
+        });
+      }
+    }
+    const lowStock = erpState.products
+      .filter((p) => p.orgId === org.id)
+      .filter((p) => activeBranchBatches.filter((b) => b.productId === p.id).reduce((s, b) => s + b.qty, 0) <= p.reorderLevel);
+    if (lowStock.length > 0) {
+      headerAlerts.push({
+        id: 'low-stock',
+        severity: 'warning',
+        title: isAr ? `${lowStock.length} أصناف وصلت لحد إعادة الطلب` : `${lowStock.length} item(s) at or below reorder level`,
+        meta: lowStock.slice(0, 2).map((p) => p.sku).join(', '),
+        targetModule: 'inventory',
+      });
+    }
+  }
+  if (canGo('prescriptions')) {
+    const pendingRx = erpState.prescriptions.filter(
+      (r) => r.orgId === org.id && r.branchId === activeBranch.id && r.status === 'pending'
+    ).length;
+    if (pendingRx > 0) {
+      headerAlerts.push({
+        id: 'pending-rx',
+        severity: 'info',
+        title: isAr ? `${pendingRx} وصفة طبية بانتظار الصرف` : `${pendingRx} prescription(s) awaiting dispense`,
+        meta: activeBranch.code,
+        targetModule: 'prescriptions',
+      });
+    }
+  }
+  if (canGo('settings') && pendingSyncCount > 0) {
+    headerAlerts.push({
+      id: 'sync-pending',
+      severity: 'info',
+      title: isAr ? `${pendingSyncCount} حدث مزامنة معلق في الطابور` : `${pendingSyncCount} queued sync outbox event(s)`,
+      meta: isOnline ? 'ready to sync' : 'offline mode',
+      targetModule: 'settings',
+    });
+  }
+
+  if (isMinimized) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-[var(--canvas)] p-6">
+        <button
+          type="button"
+          onClick={() => setIsMinimized(false)}
+          className="surface-panel rounded-lg px-5 py-3 flex items-center gap-3 cursor-pointer"
+        >
+          <PharmacyEmblem />
+          <span className="text-sm font-semibold">{t.windowControls.minimizedNotice}</span>
+        </button>
+      </div>
+    );
+  }
+
+  const sharedProps = {
+    state: erpState,
+    language,
+    orgId: org.id,
+    branchId: activeBranch.id,
+    actor: session.username,
+    roleId: session.roleId,
+    onUpdateState: handleUpdateState,
+    onNavigate: (mod: ErpModuleId) => {
+      if (authorizedModules.some((m) => m.id === mod)) {
+        setActiveModule(mod);
+      }
+    },
+  };
+
+  return (
+    <div
+      className={`min-h-screen bg-[var(--canvas)] ${
+        isMaximized ? 'p-0' : 'p-4 md:p-6 flex items-center justify-center'
+      }`}
+    >
+      <div
+        className={`desktop-window-frame flex flex-col overflow-hidden ${
+          isMaximized
+            ? 'h-screen w-full'
+            : 'h-[calc(100vh-3rem)] w-full max-w-[1400px] rounded-lg border border-[var(--border-strong)] shadow-lg'
+        }`}
+      >
+        <TitleBar
+          t={{
+            ...t,
+            phaseTag: isAr ? 'الإصدار الاحترافي الآمن · v0.4.1' : 'Hardened Professional Suite · v0.4.1',
+          }}
+          branding={branding}
+          brandTitle={resolveBrandName(branding, org, language)}
+          isMaximized={isMaximized}
+          onMinimize={handleMinimize}
+          onToggleMaximize={handleToggleMaximize}
+          onClose={handleClose}
+        />
+
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <DesktopSidebar
+            language={language}
+            collapsed={sidebarCollapsed}
+            activeRole={session.roleId}
+            activeModule={activeModule}
+            pendingSyncCount={pendingSyncCount}
+            onSelectModule={setActiveModule}
+          />
+
+          <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+            <DesktopHeader
+              language={language}
+              theme={theme}
+              sidebarCollapsed={sidebarCollapsed}
+              isOnline={isOnline}
+              org={org}
+              branches={orgBranches}
+              activeBranchId={activeBranch.id}
+              userFullName={session.fullName}
+              activeRole={session.roleId}
+              activeModuleTitle={activeModuleTitle}
+              alerts={headerAlerts}
+              onOpenCommandPalette={() => setCommandPaletteOpen(true)}
+              onNavigateModule={(mod) => {
+                if (authorizedModules.some((m) => m.id === mod)) setActiveModule(mod);
+              }}
+              onToggleSidebar={() => setSidebarCollapsed((p) => !p)}
+              onChangeBranch={(brId) => setSession({ ...session, branchId: brId })}
+              onToggleOnline={() => setIsOnline((p) => !p)}
+              onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
+              onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
+              onLogout={handleLogout}
+            />
+
+            <main className="flex-1 overflow-y-auto px-5 py-6 md:px-7">
+              <div className="max-w-[1320px] mx-auto space-y-5">
+                {effectiveModule === 'dashboard' && <DashboardView {...sharedProps} />}
+                {effectiveModule === 'organizations' && <OrganizationsView {...sharedProps} />}
+                {effectiveModule === 'branches' && <BranchesView {...sharedProps} />}
+                {effectiveModule === 'products' && <ProductsView {...sharedProps} />}
+                {effectiveModule === 'inventory' && <InventoryView {...sharedProps} />}
+                {effectiveModule === 'purchasing' && <PurchasingView {...sharedProps} />}
+                {effectiveModule === 'sales_pos' && <PosSalesView {...sharedProps} />}
+                {effectiveModule === 'customers' && <CustomersView {...sharedProps} />}
+                {effectiveModule === 'suppliers' && <SuppliersView {...sharedProps} />}
+                {effectiveModule === 'prescriptions' && <PrescriptionsView {...sharedProps} />}
+                {effectiveModule === 'accounting' && <AccountingView {...sharedProps} />}
+                {effectiveModule === 'cashboxes' && <CashboxesView {...sharedProps} />}
+                {effectiveModule === 'banks' && <BanksView {...sharedProps} />}
+                {effectiveModule === 'employees' && <EmployeesView {...sharedProps} />}
+                {effectiveModule === 'reports' && (
+                  <ReportsView state={erpState} language={language} orgId={org.id} />
+                )}
+                {effectiveModule === 'audit_logs' && (
+                  <AuditLogsView state={erpState} language={language} orgId={org.id} />
+                )}
+                {effectiveModule === 'settings' && (
+                  <SettingsView
+                    state={erpState}
+                    language={language}
+                    theme={theme}
+                    isOnline={isOnline}
+                    orgId={org.id}
+                    branding={branding}
+                    onOpenBranding={() => setShowBrandingModal(true)}
+                    onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
+                    onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
+                    onToggleOnline={() => setIsOnline((p) => !p)}
+                    onUpdateState={handleUpdateState}
+                    onOpenDocs={() => setShowDocsModal(true)}
+                  />
+                )}
+              </div>
+            </main>
+          </div>
+        </div>
+
+        <DesktopStatusBar
+          language={language}
+          isOnline={isOnline}
+          branchDbId={activeBranch.branchDbId}
+          pendingSyncCount={pendingSyncCount}
+          lastSyncAt={erpState.lastSyncAt}
+        />
+      </div>
+
+      {/* Architecture Docs Viewer Modal */}
+      {showDocsModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="surface-panel rounded-lg w-full max-w-5xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-3">
+              <div className="flex items-center gap-1 text-xs">
+                {(['inspection', 'architecture', 'database'] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setDocsTab(tab)}
+                    className={`h-8 px-3 rounded cursor-pointer font-medium ${
+                      docsTab === tab ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {t.sections[tab].label}
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowDocsModal(false)}
+                className="h-8 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer"
+              >
+                {isAr ? 'إغلاق' : 'Close'}
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5">
+              {docsTab === 'inspection' && <InspectionView t={t} language={language} />}
+              {docsTab === 'architecture' && <ArchitectureView t={t} />}
+              {docsTab === 'database' && <DatabaseView t={t} language={language} />}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Close Confirmation Notice */}
+      {showCloseNotice && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="surface-panel rounded-lg max-w-md w-full p-6 space-y-4 shadow-xl">
+            <h2 className="text-base font-semibold">{t.windowControls.closeNoticeTitle}</h2>
+            <p className="text-sm text-[var(--text-secondary)] leading-relaxed">
+              {t.windowControls.closeNoticeBody}
+            </p>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowCloseNotice(false)}
+                className="px-4 py-2 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] text-sm font-semibold cursor-pointer"
+              >
+                {t.windowControls.keepOpen}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Global Ctrl+K Command Palette */}
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        state={erpState}
+        orgId={org.id}
+        language={language}
+        theme={theme}
+        isOnline={isOnline}
+        roleId={session.roleId}
+        onNavigate={(mod) => {
+          if (authorizedModules.some((m) => m.id === mod)) setActiveModule(mod);
+        }}
+        onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
+        onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
+        onToggleOnline={() => setIsOnline((p) => !p)}
+        onOpenDocs={() => setShowDocsModal(true)}
+        onLogout={handleLogout}
+      />
+      <BrandingCustomizerModal
+        open={showBrandingModal}
+        language={language}
+        branding={branding}
+        activeOrg={org}
+        onClose={() => setShowBrandingModal(false)}
+        onSave={handleUpdateBranding}
+      />
+    </div>
+  );
+}

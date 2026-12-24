@@ -1,0 +1,1506 @@
+import { useState } from 'react';
+import { Download, FileText, Printer, RotateCcw, X } from 'lucide-react';
+import { formatMoneyMinor, generateCsvDownload } from '../../bridge/desktopBridge';
+import { ROLES } from '../../data/architectureData';
+import {
+  addBankAccount,
+  addBranchLicensed,
+  addCustomer,
+  addEmployeeLicensed,
+  addGlAccount,
+  addOrganization,
+  addPrescription,
+  addSupplier,
+  closeAndReconcileShift,
+  collectCustomerPayment,
+  computeAccountBalanceMinor,
+  findAccountByCode,
+  paySupplierBalance,
+  postBalancedJournal,
+  postCashBankTransfer,
+  postExpenseVoucher,
+  postPurchaseReturn,
+  postPurchaseTransaction,
+  postSaleTransaction,
+  reverseJournalEntry,
+  toggleCashboxShift,
+  updateEmployeeSecurity,
+  updateExchangeRate,
+} from '../../store/erpStore';
+import { ErpState, Language, RoleId } from '../../types/erp';
+
+interface SharedProps {
+  state: ErpState;
+  language: Language;
+  orgId: string;
+  branchId: string;
+  actor: string;
+  onUpdateState: (next: ErpState) => void;
+}
+
+export function PurchasingView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const suppliers = state.suppliers.filter((s) => s.orgId === orgId);
+  const products = state.products.filter((p) => p.orgId === orgId);
+  const purchases = state.purchases.filter((p) => p.orgId === orgId);
+
+  const [supplierId, setSupplierId] = useState(suppliers[0]?.id ?? '');
+  const [productId, setProductId] = useState(products[0]?.id ?? '');
+  const [lotNumber, setLotNumber] = useState('LOT-2027-A1');
+  const [expiryDate, setExpiryDate] = useState('2028-06-30');
+  const [qty, setQty] = useState('10');
+  const [unitCost, setUnitCost] = useState('5000');
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'credit'>('credit');
+  const [purQuery, setPurQuery] = useState('');
+  const [printPurId, setPrintPurId] = useState<string | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await postPurchaseTransaction(state, {
+      orgId,
+      branchId,
+      actor,
+      supplierId: supplierId || suppliers[0]?.id || '',
+      productId: productId || products[0]?.id || '',
+      lotNumber,
+      expiryDate,
+      qty: Math.round(Number(qty)),
+      unitCostMinor: Math.round(Number(unitCost) * 100),
+      paymentMethod,
+    });
+    if (!res.ok) {
+      setMsg(res.error);
+      return;
+    }
+    onUpdateState(res.state);
+    setMsg(isAr ? 'تم استلام الفاتورة، إضافة التشغيلة، وترحيل القيد المزدوج.' : 'Purchase received, batch created, and GL journal posted.');
+  };
+
+  return (
+    <div className="space-y-5">
+      <form onSubmit={handleSubmit} className="surface-panel rounded-lg p-5 space-y-4">
+        <h2 className="text-sm font-semibold">{isAr ? 'استلام فاتورة مشتريات جديدة' : 'Receive Purchase Invoice'}</h2>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+          <select value={supplierId} onChange={(e) => setSupplierId(e.target.value)} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+            {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          </select>
+          <select value={productId} onChange={(e) => setProductId(e.target.value)} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+            {products.map((p) => <option key={p.id} value={p.id}>{isAr ? p.tradeNameAr : p.tradeNameEn}</option>)}
+          </select>
+          <input value={lotNumber} onChange={(e) => setLotNumber(e.target.value)} placeholder="Lot Number" className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+          <input type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+          <input type="number" min="1" value={qty} onChange={(e) => setQty(e.target.value)} placeholder="Qty" className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+          <input type="number" min="1" step="0.01" value={unitCost} onChange={(e) => setUnitCost(e.target.value)} placeholder="Unit Cost SDG" className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 text-xs">
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="radio" checked={paymentMethod === 'credit'} onChange={() => setPaymentMethod('credit')} />
+              {isAr ? 'آجل (حساب المورد)' : 'Credit (AP)'}
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="radio" checked={paymentMethod === 'cash'} onChange={() => setPaymentMethod('cash')} />
+              {isAr ? 'نقدي (من الصندوق)' : 'Cash (Drawer)'}
+            </label>
+          </div>
+          <button type="submit" className="h-9 px-5 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer">
+            {isAr ? 'ترحيل المشتريات' : 'Post Purchase'}
+          </button>
+        </div>
+        {msg && <div className="text-xs font-medium text-[var(--accent)]">{msg}</div>}
+      </form>
+
+      {(() => {
+        const pq = purQuery.trim().toLowerCase();
+        const visiblePurchases = pq
+          ? purchases.filter((p) => {
+              const sup = suppliers.find((s) => s.id === p.supplierId)?.name ?? '';
+              return p.invoiceNo.toLowerCase().includes(pq) || p.lotNumber.toLowerCase().includes(pq) || sup.toLowerCase().includes(pq);
+            })
+          : purchases;
+        const printed = printPurId ? purchases.find((x) => x.id === printPurId) : null;
+        return (
+          <>
+            <section className="surface-panel rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2 text-sm font-semibold">
+                <span>{isAr ? `فواتير المشتريات المرحلة (${visiblePurchases.length})` : `Posted Purchase Invoices (${visiblePurchases.length})`}</span>
+                <div className="flex items-center gap-2 text-xs font-normal">
+                  <input
+                    type="search"
+                    value={purQuery}
+                    onChange={(e) => setPurQuery(e.target.value)}
+                    placeholder={isAr ? 'بحث بالفاتورة أو المورد أو التشغيلة...' : 'Filter invoice, supplier, lot...'}
+                    className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] w-48"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      generateCsvDownload(
+                        'purchase_invoices.csv',
+                        ['Invoice No', 'Supplier', 'Product', 'Lot', 'Expiry', 'Qty', 'Total SDG', 'Method'],
+                        visiblePurchases.map((pur) => [
+                          pur.invoiceNo,
+                          suppliers.find((s) => s.id === pur.supplierId)?.name ?? pur.supplierId,
+                          products.find((p) => p.id === pur.productId)?.tradeNameEn ?? pur.productId,
+                          pur.lotNumber,
+                          pur.expiryDate,
+                          pur.qty,
+                          (pur.totalMinor / 100).toFixed(2),
+                          pur.paymentMethod,
+                        ])
+                      )
+                    }
+                    className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    CSV
+                  </button>
+                </div>
+              </div>
+              {visiblePurchases.length === 0 ? (
+                <div className="p-6 text-sm text-[var(--text-muted)]">{isAr ? 'لا توجد فواتير مشتريات مطابقة.' : 'No matching purchase invoices.'}</div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                        <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'رقم الفاتورة' : 'Invoice No'}</th>
+                        <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'المورد' : 'Supplier'}</th>
+                        <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'التشغيلة' : 'Lot / Expiry'}</th>
+                        <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الكمية' : 'Qty'}</th>
+                        <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الإجمالي' : 'Total'}</th>
+                        <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'إجراء' : 'Action'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {visiblePurchases.map((pur) => {
+                        const isReturned = (state.purchaseReturns ?? []).some((r) => r.originalPurchaseId === pur.id);
+                        const supName = suppliers.find((s) => s.id === pur.supplierId)?.name ?? pur.supplierId;
+                        return (
+                          <tr key={pur.id}>
+                            <td className="py-2.5 px-4 font-mono font-semibold" dir="ltr">{pur.invoiceNo}</td>
+                            <td className="py-2.5 px-4">{supName}</td>
+                            <td className="py-2.5 px-4 font-mono text-[var(--text-secondary)]" dir="ltr">{pur.lotNumber} · {pur.expiryDate}</td>
+                            <td className="py-2.5 px-4 font-mono tabular-nums text-end">{pur.qty}</td>
+                            <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">{formatMoneyMinor(pur.totalMinor)}</td>
+                            <td className="py-2.5 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
+                              <button
+                                type="button"
+                                onClick={() => setPrintPurId(pur.id)}
+                                className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                {isAr ? 'عرض' : 'View'}
+                              </button>
+                              {isReturned ? (
+                                <span className="text-[11px] font-mono text-[#D97706]">{isAr ? 'مرتجع للمورد' : 'returned'}</span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const res = await postPurchaseReturn(state, {
+                                      orgId,
+                                      branchId,
+                                      actor,
+                                      purchaseId: pur.id,
+                                      reason: isAr ? 'مرتجع مشتريات للمورد' : 'Supplier purchase return',
+                                    });
+                                    if (res.ok) {
+                                      onUpdateState(res.state);
+                                      setMsg(isAr ? 'تم إرجاع فاتورة المشتريات وخصم التشغيلة وترحيل القيد العكسي.' : 'Purchase returned, batch deducted, and GL reversed.');
+                                    } else {
+                                      setMsg(res.error);
+                                    }
+                                  }}
+                                  className="text-[#DC2626] hover:underline cursor-pointer"
+                                >
+                                  {isAr ? 'إرجاع' : 'Return'}
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+
+            {printed && (
+              <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setPrintPurId(null)}>
+                <div className="surface-panel rounded-lg max-w-md w-full p-6 space-y-4 text-xs" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex items-start justify-between border-b border-[var(--border-hairline)] pb-3">
+                    <div>
+                      <div className="text-base font-bold">{isAr ? 'سند استلام فاتورة مشتريات' : 'Purchase Receiving Voucher'}</div>
+                      <div className="font-mono text-[var(--text-muted)]" dir="ltr">{printed.invoiceNo} · {printed.createdAt.slice(0, 19).replace('T', ' ')}</div>
+                    </div>
+                    <button type="button" onClick={() => setPrintPurId(null)} className="h-7 w-7 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+                  </div>
+                  <div className="space-y-2">
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'المورد:' : 'Supplier:'}</span><span className="font-semibold">{suppliers.find((s) => s.id === printed.supplierId)?.name}</span></div>
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'الصنف:' : 'Medicine:'}</span><span className="font-semibold">{(() => { const p = products.find((x) => x.id === printed.productId); return p ? (isAr ? p.tradeNameAr : p.tradeNameEn) : printed.productId; })()}</span></div>
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'التشغيلة / الصلاحية:' : 'Lot / Expiry:'}</span><span className="font-mono" dir="ltr">{printed.lotNumber} · {printed.expiryDate}</span></div>
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'الكمية × التكلفة:' : 'Qty × Unit Cost:'}</span><span className="font-mono" dir="ltr">{printed.qty} × {formatMoneyMinor(printed.unitCostMinor)}</span></div>
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'طريقة الدفع:' : 'Payment:'}</span><span className="font-mono">{printed.paymentMethod}</span></div>
+                    <div className="flex justify-between border-t border-[var(--border-hairline)] pt-2 text-sm font-bold"><span>{isAr ? 'الإجمالي' : 'Total'}</span><span className="font-mono" dir="ltr">{formatMoneyMinor(printed.totalMinor)}</span></div>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button type="button" onClick={() => window.print()} className="h-8 px-3 rounded border border-[var(--border-hairline)] flex items-center gap-1.5 cursor-pointer"><Printer className="w-3.5 h-3.5" />{isAr ? 'طباعة' : 'Print'}</button>
+                    <button type="button" onClick={() => setPrintPurId(null)} className="h-8 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إغلاق' : 'Close'}</button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
+        );
+      })()}
+    </div>
+  );
+}
+
+export function AccountingView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const accounts = state.accounts.filter((a) => a.orgId === orgId);
+  const journals = state.journals.filter((j) => j.orgId === orgId);
+  const [tab, setTab] = useState<'ledger' | 'coa'>('ledger');
+  const [debitAcc, setDebitAcc] = useState(accounts[0]?.id ?? '');
+  const [creditAcc, setCreditAcc] = useState(accounts[1]?.id ?? '');
+  const [amount, setAmount] = useState('');
+  const [desc, setDesc] = useState('');
+  const [jeQuery, setJeQuery] = useState('');
+  const [jeSourceFilter, setJeSourceFilter] = useState('all');
+  const [newAcc, setNewAcc] = useState<{ code: string; nameAr: string; nameEn: string; type: 'asset' | 'liability' | 'equity' | 'revenue' | 'expense' }>({
+    code: '',
+    nameAr: '',
+    nameEn: '',
+    type: 'expense',
+  });
+  const [err, setErr] = useState<string | null>(null);
+
+  const handleManualJournal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const minor = Math.round(Number(amount) * 100);
+    if (!desc.trim() || minor <= 0 || debitAcc === creditAcc) {
+      setErr(isAr ? 'تأكد من الوصف والمبلغ واختلاف حسابي المدين والدائن.' : 'Provide description, positive amount, and distinct debit/credit accounts.');
+      return;
+    }
+    const res = await postBalancedJournal(state, {
+      orgId,
+      branchId,
+      actor,
+      description: desc.trim(),
+      sourceType: 'manual',
+      lines: [
+        { accountId: debitAcc, debitMinor: minor, creditMinor: 0 },
+        { accountId: creditAcc, debitMinor: 0, creditMinor: minor },
+      ],
+    });
+    if (!res.ok) { setErr(res.error); return; }
+    onUpdateState(res.state);
+    setAmount('');
+    setDesc('');
+    setErr(null);
+  };
+
+  const handleReverse = async (journalId: string) => {
+    const res = await reverseJournalEntry(state, { journalId, orgId, branchId, actor });
+    if (res.ok) onUpdateState(res.state);
+  };
+
+  const [expDesc, setExpDesc] = useState('');
+  const [expAmount, setExpAmount] = useState('');
+  const [expMethod, setExpMethod] = useState<'cash' | 'bank'>('cash');
+
+  const handleQuickExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const res = await postExpenseVoucher(state, {
+      orgId,
+      branchId,
+      actor,
+      category: expDesc,
+      amountMinor: Math.round(Number(expAmount) * 100),
+      method: expMethod,
+    });
+    if (!res.ok) {
+      setErr(res.error);
+      return;
+    }
+    onUpdateState(res.state);
+    setExpDesc('');
+    setExpAmount('');
+    setErr(null);
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1 p-1 w-fit rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs">
+          <button type="button" onClick={() => setTab('ledger')} className={`h-8 px-3 rounded cursor-pointer font-medium ${tab === 'ledger' ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
+            {isAr ? `دفتر القيود اليومية (${journals.length})` : `Journal Ledger (${journals.length})`}
+          </button>
+          <button type="button" onClick={() => setTab('coa')} className={`h-8 px-3 rounded cursor-pointer font-medium ${tab === 'coa' ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
+            {isAr ? `شجرة الحسابات (${accounts.length})` : `Chart of Accounts (${accounts.length})`}
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            if (tab === 'ledger') {
+              generateCsvDownload(
+                'journal_ledger.csv',
+                ['Entry No', 'Date', 'Source', 'Status', 'Description'],
+                journals.map((j) => [j.entryNo, j.date, j.sourceType, j.status, j.description])
+              );
+            } else {
+              generateCsvDownload(
+                'chart_of_accounts.csv',
+                ['Code', 'Arabic Name', 'English Name', 'Type', 'Net Balance SDG'],
+                accounts.map((a) => [a.code, a.nameAr, a.nameEn, a.type, (computeAccountBalanceMinor(state, a.id).netMinor / 100).toFixed(2)])
+              );
+            }
+          }}
+          className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5" />
+          {isAr ? 'تصدير CSV' : 'Export CSV'}
+        </button>
+      </div>
+
+      {/* Quick Operating Expense Voucher (5100) */}
+      <form onSubmit={handleQuickExpense} className="surface-panel rounded-lg p-4 flex flex-wrap items-end gap-3 text-xs">
+        <div className="space-y-1 flex-1 min-w-[200px]">
+          <label className="block text-[var(--text-muted)]">{isAr ? 'سند صرف مصروف تشغيلي (حـ/ 5100)' : 'Quick Expense Voucher (GL 5100)'}</label>
+          <input required value={expDesc} onChange={(e) => setExpDesc(e.target.value)} placeholder={isAr ? 'إيجار، كهرباء، رواتب، صيانة...' : 'Rent, electricity, salaries, maintenance...'} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        </div>
+        <div className="space-y-1 w-32">
+          <label className="block text-[var(--text-muted)]">{isAr ? 'المبلغ (SDG)' : 'Amount (SDG)'}</label>
+          <input required type="number" step="0.01" min="0.01" value={expAmount} onChange={(e) => setExpAmount(e.target.value)} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        </div>
+        <select value={expMethod} onChange={(e) => setExpMethod(e.target.value as 'cash' | 'bank')} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+          <option value="cash">{isAr ? 'من الصندوق (1010)' : 'Cash (1010)'}</option>
+          <option value="bank">{isAr ? 'من البنك (1020)' : 'Bank (1020)'}</option>
+        </select>
+        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
+          {isAr ? 'صرف المصروف' : 'Post Expense'}
+        </button>
+      </form>
+
+      <form onSubmit={handleManualJournal} className="surface-panel rounded-lg p-4 grid grid-cols-1 md:grid-cols-12 gap-3 text-xs items-end">
+        <div className="md:col-span-3 space-y-1">
+          <label className="block text-[var(--text-muted)]">{isAr ? 'مدين (Debit)' : 'Debit Account'}</label>
+          <select value={debitAcc} onChange={(e) => setDebitAcc(e.target.value)} className="w-full h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {isAr ? a.nameAr : a.nameEn}</option>)}
+          </select>
+        </div>
+        <div className="md:col-span-3 space-y-1">
+          <label className="block text-[var(--text-muted)]">{isAr ? 'دائن (Credit)' : 'Credit Account'}</label>
+          <select value={creditAcc} onChange={(e) => setCreditAcc(e.target.value)} className="w-full h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+            {accounts.map((a) => <option key={a.id} value={a.id}>{a.code} — {isAr ? a.nameAr : a.nameEn}</option>)}
+          </select>
+        </div>
+        <div className="md:col-span-2 space-y-1">
+          <label className="block text-[var(--text-muted)]">{isAr ? 'المبلغ (SDG)' : 'Amount (SDG)'}</label>
+          <input type="number" step="0.01" min="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} className="w-full h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        </div>
+        <div className="md:col-span-2 space-y-1">
+          <label className="block text-[var(--text-muted)]">{isAr ? 'البيان' : 'Description'}</label>
+          <input value={desc} onChange={(e) => setDesc(e.target.value)} className="w-full h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        </div>
+        <button type="submit" className="md:col-span-2 h-9 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
+          {isAr ? 'ترحيل قيد' : 'Post Entry'}
+        </button>
+        {err && <div className="md:col-span-12 text-[#DC2626] font-medium">{err}</div>}
+      </form>
+
+      {tab === 'ledger' ? (() => {
+        const jq = jeQuery.trim().toLowerCase();
+        const filteredJournals = journals.filter((je) => {
+          const matchSrc = jeSourceFilter === 'all' || je.sourceType === jeSourceFilter;
+          const matchQ = !jq || je.entryNo.toLowerCase().includes(jq) || je.description.toLowerCase().includes(jq);
+          return matchSrc && matchQ;
+        });
+        return (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <input
+                type="search"
+                value={jeQuery}
+                onChange={(e) => setJeQuery(e.target.value)}
+                placeholder={isAr ? 'بحث برقم القيد أو البيان...' : 'Search entry no or description...'}
+                className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] flex-1 min-w-[180px] max-w-xs"
+              />
+              <select
+                value={jeSourceFilter}
+                onChange={(e) => setJeSourceFilter(e.target.value)}
+                className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
+                dir="ltr"
+              >
+                <option value="all">{isAr ? 'جميع المصادر' : 'All Sources'}</option>
+                {(['opening', 'sale', 'purchase', 'cash', 'bank', 'manual', 'reversal'] as const).map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+              <span className="text-[var(--text-muted)] font-mono">{filteredJournals.length} / {journals.length}</span>
+            </div>
+            {filteredJournals.map((je) => (
+              <section key={je.id} className="surface-panel rounded-lg overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="font-mono font-semibold me-2" dir="ltr">{je.entryNo}</span>
+                    <span className="font-mono text-[11px] text-[var(--text-muted)] me-2" dir="ltr">[{je.sourceType}]</span>
+                    <span className="text-[var(--text-secondary)]">{je.description}</span>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className={`font-mono ${je.status === 'reversed' ? 'text-[#D97706]' : 'text-[#16A34A]'}`}>
+                      {je.status}
+                    </span>
+                    {je.status === 'posted' && je.sourceType !== 'reversal' && (
+                      <button type="button" onClick={() => handleReverse(je.id)} className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer">
+                        <RotateCcw className="w-3 h-3" />
+                        {isAr ? 'قيد عكسي' : 'Reverse'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <table className="w-full text-xs">
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {je.lines.map((line, idx) => {
+                      const acc = state.accounts.find((a) => a.id === line.accountId);
+                      return (
+                        <tr key={idx}>
+                          <td className="py-2 px-4 font-mono text-[var(--text-muted)] w-20" dir="ltr">{acc?.code}</td>
+                          <td className="py-2 px-4">{acc ? (isAr ? acc.nameAr : acc.nameEn) : line.accountId}</td>
+                          <td className="py-2 px-4 font-mono tabular-nums text-end w-40" dir="ltr">{line.debitMinor > 0 ? formatMoneyMinor(line.debitMinor) : '—'}</td>
+                          <td className="py-2 px-4 font-mono tabular-nums text-end w-40" dir="ltr">{line.creditMinor > 0 ? formatMoneyMinor(line.creditMinor) : '—'}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </section>
+            ))}
+          </div>
+        );
+      })() : (
+        <div className="space-y-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const res = await addGlAccount(state, { orgId, branchId, actor, ...newAcc });
+              if (!res.ok) { setErr(res.error); return; }
+              onUpdateState(res.state);
+              setNewAcc({ code: '', nameAr: '', nameEn: '', type: 'expense' });
+              setErr(null);
+            }}
+            className="surface-panel rounded-lg p-4 flex flex-wrap items-end gap-2 text-xs"
+          >
+            <input required value={newAcc.code} onChange={(e) => setNewAcc({ ...newAcc, code: e.target.value })} placeholder={isAr ? 'الرمز (مثلاً 5200)' : 'Code (e.g. 5200)'} className="h-9 px-2.5 w-32 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            <input required value={newAcc.nameAr} onChange={(e) => setNewAcc({ ...newAcc, nameAr: e.target.value })} placeholder={isAr ? 'اسم الحساب بالعربية *' : 'Arabic Name *'} className="h-9 px-2.5 flex-1 min-w-[140px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            <input value={newAcc.nameEn} onChange={(e) => setNewAcc({ ...newAcc, nameEn: e.target.value })} placeholder={isAr ? 'الاسم الإنجليزي' : 'English Name'} className="h-9 px-2.5 flex-1 min-w-[140px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            <select value={newAcc.type} onChange={(e) => setNewAcc({ ...newAcc, type: e.target.value as typeof newAcc.type })} className="h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+              <option value="asset">{isAr ? 'أصل (Asset)' : 'Asset'}</option>
+              <option value="liability">{isAr ? 'التزام (Liability)' : 'Liability'}</option>
+              <option value="equity">{isAr ? 'ملكية (Equity)' : 'Equity'}</option>
+              <option value="revenue">{isAr ? 'إيراد (Revenue)' : 'Revenue'}</option>
+              <option value="expense">{isAr ? 'مصروف (Expense)' : 'Expense'}</option>
+            </select>
+            <button type="submit" className="h-9 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
+              {isAr ? 'إضافة حساب' : 'Add Account'}
+            </button>
+          </form>
+
+          <section className="surface-panel rounded-lg overflow-hidden">
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الرمز' : 'Code'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الحساب' : 'Account'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'النوع' : 'Type'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الرصيد الصافي' : 'Net Balance'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {accounts.map((acc) => {
+                  const bal = computeAccountBalanceMinor(state, acc.id);
+                  return (
+                    <tr key={acc.id}>
+                      <td className="py-2.5 px-4 font-mono" dir="ltr">{acc.code}</td>
+                      <td className="py-2.5 px-4 font-medium">{isAr ? acc.nameAr : acc.nameEn}</td>
+                      <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]">{acc.type}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">{formatMoneyMinor(bal.netMinor)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function CashboxesView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const boxes = state.cashboxes.filter((c) => c.orgId === orgId);
+  const [countedMap, setCountedMap] = useState<Record<string, string>>({});
+  const [msg, setMsg] = useState<string | null>(null);
+  const history = (state.shiftHistory ?? []).filter((h) => h.orgId === orgId);
+
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {boxes.map((cb) => {
+          const bal = computeAccountBalanceMinor(state, cb.glAccountId);
+          return (
+            <div key={cb.id} className="surface-panel rounded-lg p-5 space-y-3">
+              <div className="flex justify-between text-xs text-[var(--text-muted)]">
+                <span>{isAr ? 'صندوق فرع' : 'Branch Cashbox'}</span>
+                <span className={`font-mono ${cb.isShiftOpen ? 'text-[#16A34A]' : 'text-[#D97706]'}`}>
+                  {cb.isShiftOpen ? (isAr ? 'وردية مفتوحة' : 'Shift Open') : (isAr ? 'وردية مغلقة' : 'Shift Closed')}
+                </span>
+              </div>
+              <h3 className="text-base font-semibold">{isAr ? cb.nameAr : cb.nameEn}</h3>
+              <div className="text-2xl font-bold font-mono tabular-nums text-[var(--accent)]" dir="ltr">
+                {formatMoneyMinor(bal.netMinor)}
+              </div>
+              {cb.isShiftOpen ? (
+                <div className="flex items-center gap-2 pt-2 border-t border-[var(--border-hairline)] text-xs">
+                  <input
+                    type="number"
+                    step="0.01"
+                    placeholder={isAr ? 'الرصيد الفعلي المعدود (SDG)' : 'Counted Cash (SDG)'}
+                    value={countedMap[cb.id] ?? ''}
+                    onChange={(e) => setCountedMap({ ...countedMap, [cb.id]: e.target.value })}
+                    className="h-9 px-2.5 flex-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+                    dir="ltr"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const raw = (countedMap[cb.id] ?? '').trim();
+                      const val = raw !== '' ? Number(raw) : bal.netMinor / 100;
+                      if (!Number.isFinite(val) || val < 0) {
+                        setMsg(isAr ? 'يرجى إدخال مبلغ فعلي صالح (صفر أو أكبر).' : 'Enter a valid non-negative counted cash amount.');
+                        return;
+                      }
+                      const res = await closeAndReconcileShift(state, {
+                        orgId,
+                        branchId,
+                        cashboxId: cb.id,
+                        countedMinor: Math.round(val * 100),
+                        actor,
+                      });
+                      if (res.ok) {
+                        onUpdateState(res.state);
+                        setMsg(isAr ? 'تمت مطابقة الوردية وإغلاقها وترحيل أي فرق تلقائياً.' : 'Shift reconciled & closed; variance journal posted if non-zero.');
+                        setCountedMap({ ...countedMap, [cb.id]: '' });
+                      } else {
+                        setMsg(res.error);
+                      }
+                    }}
+                    className="h-9 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    {isAr ? 'مطابقة وإغلاق' : 'Reconcile & Close'}
+                  </button>
+                </div>
+              ) : (
+                <div className="pt-2 border-t border-[var(--border-hairline)]">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await toggleCashboxShift(state, { orgId, branchId, actor, cashboxId: cb.id, open: true });
+                      if (res.ok) {
+                        onUpdateState(res.state);
+                        setMsg(isAr ? 'تم فتح وردية جديدة للصندوق.' : 'New cashbox shift opened.');
+                      } else {
+                        setMsg(res.error);
+                      }
+                    }}
+                    className="w-full h-9 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer"
+                  >
+                    {isAr ? 'فتح وردية جديدة' : 'Open New Shift'}
+                  </button>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      {msg && <div className="text-xs font-medium text-[var(--accent)]">{msg}</div>}
+      {history.length > 0 && (
+        <section className="surface-panel rounded-lg overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-semibold">
+            {isAr ? 'سجل مطابقة الورديات' : 'Shift Reconciliation Log'}
+          </div>
+          <table className="w-full text-xs border-collapse">
+            <tbody className="divide-y divide-[var(--border-hairline)]">
+              {history.map((h) => (
+                <tr key={h.id}>
+                  <td className="py-2 px-4 font-mono" dir="ltr">{h.closedAt.slice(0, 19).replace('T', ' ')}</td>
+                  <td className="py-2 px-4 font-mono tabular-nums" dir="ltr">{formatMoneyMinor(h.expectedMinor)}</td>
+                  <td className="py-2 px-4 font-mono tabular-nums" dir="ltr">{formatMoneyMinor(h.countedMinor)}</td>
+                  <td className={`py-2 px-4 font-mono tabular-nums text-end font-semibold ${h.varianceMinor === 0 ? 'text-[#16A34A]' : 'text-[#D97706]'}`} dir="ltr">
+                    Δ {formatMoneyMinor(h.varianceMinor)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+    </div>
+  );
+}
+
+export function BanksView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const banks = state.banks.filter((b) => b.orgId === orgId);
+  const bankGl = findAccountByCode(state, orgId, '1020');
+  const bankBal = computeAccountBalanceMinor(state, bankGl).netMinor;
+  const rates = state.exchangeRates ?? [
+    { currency: 'USD' as const, rateToSdg: 2550, updatedAt: '' },
+    { currency: 'SAR' as const, rateToSdg: 680, updatedAt: '' },
+  ];
+  const [rateDraft, setRateDraft] = useState<Record<string, string>>({});
+  const [trfDir, setTrfDir] = useState<'cash_to_bank' | 'bank_to_cash'>('cash_to_bank');
+  const [trfAmount, setTrfAmount] = useState('');
+  const [trfNote, setTrfNote] = useState('');
+  const [bankName, setBankName] = useState('');
+  const [acctNo, setAcctNo] = useState('');
+  const [acctCur, setAcctCur] = useState<'SDG' | 'USD' | 'SAR'>('SDG');
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const treasuryVouchers = (state.vouchers ?? []).filter(
+    (v) => v.orgId === orgId && (v.type === 'cash_to_bank' || v.type === 'bank_to_cash')
+  );
+
+  return (
+    <div className="space-y-5">
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const res = await addBankAccount(state, { orgId, branchId, actor, bankName, accountNumber: acctNo, currency: acctCur });
+          if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
+          onUpdateState(res.state);
+          setBankName(''); setAcctNo('');
+          setMsg({ ok: true, text: isAr ? 'تمت إضافة الحساب البنكي.' : 'Bank account added.' });
+        }}
+        className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs"
+      >
+        <input required value={bankName} onChange={(e) => setBankName(e.target.value)} placeholder={isAr ? 'اسم البنك *' : 'Bank Name *'} className="h-9 px-3 flex-1 min-w-[160px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <input required value={acctNo} onChange={(e) => setAcctNo(e.target.value)} placeholder={isAr ? 'رقم الحساب *' : 'Account No *'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        <select value={acctCur} onChange={(e) => setAcctCur(e.target.value as 'SDG' | 'USD' | 'SAR')} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+          <option value="SDG">SDG</option>
+          <option value="USD">USD</option>
+          <option value="SAR">SAR</option>
+        </select>
+        <button type="submit" className="h-9 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
+          {isAr ? 'إضافة حساب' : 'Add Account'}
+        </button>
+      </form>
+
+      <section className="surface-panel rounded-lg overflow-hidden">
+        <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex justify-between text-xs">
+          <span className="font-semibold text-sm">{isAr ? 'الحسابات البنكية' : 'Bank Accounts'}</span>
+          <span className="font-mono tabular-nums font-semibold" dir="ltr">GL 1020: {formatMoneyMinor(bankBal)}</span>
+        </div>
+        <table className="w-full text-xs border-collapse">
+          <tbody className="divide-y divide-[var(--border-hairline)]">
+            {banks.map((b) => (
+              <tr key={b.id}>
+                <td className="py-3 px-4 font-semibold">{b.bankName}</td>
+                <td className="py-3 px-4 font-mono text-[var(--text-secondary)]" dir="ltr">{b.accountNumber}</td>
+                <td className="py-3 px-4 font-mono text-end">{b.currency}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const res = await postCashBankTransfer(state, {
+            orgId,
+            branchId,
+            actor,
+            direction: trfDir,
+            amountMinor: Math.round(Number(trfAmount) * 100),
+            note: trfNote,
+          });
+          if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
+          onUpdateState(res.state);
+          setTrfAmount(''); setTrfNote('');
+          setMsg({ ok: true, text: isAr ? 'تم ترحيل التحويل بين الصندوق والبنك.' : 'Cash/Bank transfer journal posted.' });
+        }}
+        className="surface-panel rounded-lg p-5 space-y-3 text-xs"
+      >
+        <h3 className="text-sm font-semibold">{isAr ? 'تحويل نقدي بين الصندوق والبنك (إيداع / سحب)' : 'Cashbox ↔ Bank Transfer'}</h3>
+        <div className="flex flex-wrap gap-3">
+          <select value={trfDir} onChange={(e) => setTrfDir(e.target.value as 'cash_to_bank' | 'bank_to_cash')} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+            <option value="cash_to_bank">{isAr ? 'إيداع: صندوق → بنك (1010 → 1020)' : 'Deposit: Cash → Bank'}</option>
+            <option value="bank_to_cash">{isAr ? 'سحب: بنك → صندوق (1020 → 1010)' : 'Withdraw: Bank → Cash'}</option>
+          </select>
+          <input required type="number" step="0.01" min="0.01" value={trfAmount} onChange={(e) => setTrfAmount(e.target.value)} placeholder={isAr ? 'المبلغ (SDG)' : 'Amount (SDG)'} className="h-9 w-36 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+          <input value={trfNote} onChange={(e) => setTrfNote(e.target.value)} placeholder={isAr ? 'رقم الإيصال البنكي / ملاحظة' : 'Bank slip / note'} className="h-9 flex-1 min-w-[180px] px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+          <button type="submit" className="h-9 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
+            {isAr ? 'ترحيل التحويل' : 'Post Transfer'}
+          </button>
+        </div>
+        {msg && <div className={`font-medium ${msg.ok ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>{msg.text}</div>}
+        {treasuryVouchers.length > 0 && (
+          <div className="pt-2 border-t border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)]">
+            {treasuryVouchers.slice(0, 5).map((v) => (
+              <div key={v.id} className="py-1.5 flex justify-between gap-2 font-mono" dir="ltr">
+                <span>{v.voucherNo} · {v.counterpartyName}</span>
+                <span className="font-semibold">{formatMoneyMinor(v.amountMinor)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </form>
+
+      <section className="surface-panel rounded-lg p-5 space-y-3">
+        <h3 className="text-sm font-semibold">{isAr ? 'أسعار الصرف مقابل الجنيه السوداني (SDG)' : 'Exchange Rates vs SDG'}</h3>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          {rates.map((r) => (
+            <div key={r.currency} className="flex items-center justify-between gap-2 p-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+              <span className="font-mono font-semibold" dir="ltr">1 {r.currency} = {r.rateToSdg} SDG</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min="1"
+                  placeholder={String(r.rateToSdg)}
+                  value={rateDraft[r.currency] ?? ''}
+                  onChange={(e) => setRateDraft({ ...rateDraft, [r.currency]: e.target.value })}
+                  className="h-8 w-24 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
+                  dir="ltr"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const num = Number(rateDraft[r.currency]);
+                    if (!num || num <= 0) return;
+                    onUpdateState(await updateExchangeRate(state, { orgId, branchId, actor, currency: r.currency, rateToSdg: num }));
+                    setRateDraft({ ...rateDraft, [r.currency]: '' });
+                  }}
+                  className="h-8 px-2.5 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer"
+                >
+                  {isAr ? 'تحديث' : 'Save'}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export function CustomersView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const customers = state.customers.filter((c) => c.orgId === orgId);
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [insurance, setInsurance] = useState('');
+  const [payDraft, setPayDraft] = useState<Record<string, string>>({});
+  const [payMethod, setPayMethod] = useState<'cash' | 'bank'>('cash');
+  const [stmtCustomerId, setStmtCustomerId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const receipts = (state.vouchers ?? []).filter((v) => v.orgId === orgId && v.type === 'customer_receipt');
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    const next = await addCustomer(state, { orgId, branchId, actor, fullName: name, phone, insuranceProvider: insurance || 'نقدي', creditLimitMinor: 10000000 });
+    onUpdateState(next);
+    setName(''); setPhone(''); setInsurance('');
+  };
+
+  return (
+    <div className="space-y-4">
+      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
+        <input required value={name} onChange={(e) => setName(e.target.value)} placeholder={isAr ? 'اسم العميل *' : 'Customer Name *'} className="h-9 px-3 flex-1 min-w-[160px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={isAr ? 'الهاتف' : 'Phone'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        <input value={insurance} onChange={(e) => setInsurance(e.target.value)} placeholder={isAr ? 'جهة التأمين' : 'Insurance'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة' : 'Add'}</button>
+      </form>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-2">
+          <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as 'cash' | 'bank')} className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)]">
+            <option value="cash">{isAr ? 'التحصيل عبر: الصندوق النقدي (1010)' : 'Collect via: Cashbox (1010)'}</option>
+            <option value="bank">{isAr ? 'التحصيل عبر: البنك (1020)' : 'Collect via: Bank (1020)'}</option>
+          </select>
+          <button
+            type="button"
+            onClick={() =>
+              generateCsvDownload(
+                'customers.csv',
+                ['Name', 'Phone', 'Insurance', 'Balance SDG'],
+                customers.map((c) => [c.fullName, c.phone, c.insuranceProvider, (c.balanceMinor / 100).toFixed(2)])
+              )
+            }
+            className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium flex items-center gap-1 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            CSV
+          </button>
+        </div>
+        {feedback && <span className={feedback.ok ? 'text-[#16A34A] font-medium' : 'text-[#DC2626] font-medium'}>{feedback.text}</span>}
+      </div>
+      <section className="surface-panel rounded-lg overflow-hidden">
+        <table className="w-full text-xs border-collapse">
+          <thead>
+            <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+              <th className="py-2.5 px-4 text-start">{isAr ? 'الاسم' : 'Name'}</th>
+              <th className="py-2.5 px-4 text-start">{isAr ? 'التأمين' : 'Insurance'}</th>
+              <th className="py-2.5 px-4 text-end">{isAr ? 'الرصيد المستحق' : 'Balance'}</th>
+              <th className="py-2.5 px-4 text-end">{isAr ? 'سند قبض' : 'Collect'}</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--border-hairline)]">
+            {customers.map((c) => (
+              <tr key={c.id}>
+                <td className="py-2.5 px-4 font-semibold">{c.fullName} <span className="text-[var(--text-muted)] font-mono font-normal ms-2" dir="ltr">{c.phone}</span></td>
+                <td className="py-2.5 px-4 text-[var(--text-secondary)]">{c.insuranceProvider}</td>
+                <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">{formatMoneyMinor(c.balanceMinor)}</td>
+                <td className="py-2.5 px-4 text-end whitespace-nowrap">
+                  <div className="inline-flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setStmtCustomerId(c.id)}
+                      className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      {isAr ? 'كشف' : 'Statement'}
+                    </button>
+                    {c.balanceMinor > 0 && (
+                      <>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder={(c.balanceMinor / 100).toFixed(2)}
+                          value={payDraft[c.id] ?? ''}
+                          onChange={(e) => setPayDraft({ ...payDraft, [c.id]: e.target.value })}
+                          className="h-7 w-24 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+                          dir="ltr"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const raw = payDraft[c.id];
+                            const amtMinor = raw ? Math.round(Number(raw) * 100) : c.balanceMinor;
+                            const res = await collectCustomerPayment(state, { orgId, branchId, actor, customerId: c.id, amountMinor: amtMinor, method: payMethod });
+                            if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+                            onUpdateState(res.state);
+                            setPayDraft({ ...payDraft, [c.id]: '' });
+                            setFeedback({ ok: true, text: isAr ? 'تم تحصيل الدفعة وترحيل سند القبض.' : 'Payment collected and AR receipt posted.' });
+                          }}
+                          className="h-7 px-2.5 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer"
+                        >
+                          {isAr ? 'تحصيل' : 'Collect'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+      {receipts.length > 0 && (
+        <section className="surface-panel rounded-lg overflow-hidden">
+          <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-semibold">
+            {isAr ? 'سندات القبض الأخيرة' : 'Recent Collection Receipts'}
+          </div>
+          <div className="divide-y divide-[var(--border-hairline)] text-xs">
+            {receipts.slice(0, 5).map((v) => (
+              <div key={v.id} className="px-4 py-2 flex justify-between font-mono" dir="ltr">
+                <span>{v.voucherNo} · {v.counterpartyName} ({v.paymentMethod})</span>
+                <span className="font-semibold text-[#16A34A]">{formatMoneyMinor(v.amountMinor)}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+      {stmtCustomerId && (() => {
+        const cust = customers.find((x) => x.id === stmtCustomerId);
+        if (!cust) return null;
+        const rows = [
+          ...state.sales
+            .filter((s) => s.orgId === orgId && s.customerId === cust.id)
+            .map((s) => ({
+              date: s.createdAt,
+              ref: s.receiptNo,
+              desc: `${isAr ? 'فاتورة بيع' : 'Sales Invoice'} (${s.paymentMethod})`,
+              debitMinor: s.paymentMethod === 'credit' ? s.totalMinor : 0,
+              creditMinor: 0,
+            })),
+          ...receipts
+            .filter((v) => v.counterpartyName === cust.fullName)
+            .map((v) => ({
+              date: v.createdAt,
+              ref: v.voucherNo,
+              desc: `${isAr ? 'سند قبض' : 'Collection Receipt'} (${v.paymentMethod})`,
+              debitMinor: 0,
+              creditMinor: v.amountMinor,
+            })),
+        ].sort((a, b) => a.date.localeCompare(b.date));
+        return (
+          <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setStmtCustomerId(null)}>
+            <div className="surface-panel rounded-lg max-w-2xl w-full max-h-[82vh] flex flex-col overflow-hidden text-xs" onClick={(e) => e.stopPropagation()}>
+              <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-bold">{isAr ? `كشف حساب عميل: ${cust.fullName}` : `Customer Statement: ${cust.fullName}`}</div>
+                  <div className="font-mono text-[var(--text-muted)]" dir="ltr">{isAr ? 'الرصيد الحالي:' : 'Current Balance:'} {formatMoneyMinor(cust.balanceMinor)}</div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => generateCsvDownload(`statement_${cust.fullName}.csv`, ['Date', 'Ref', 'Description', 'Debit SDG', 'Credit SDG'], rows.map((r) => [r.date, r.ref, r.desc, (r.debitMinor / 100).toFixed(2), (r.creditMinor / 100).toFixed(2)]))}
+                    className="h-8 px-2.5 rounded border border-[var(--border-hairline)] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />CSV
+                  </button>
+                  <button type="button" onClick={() => window.print()} className="h-8 px-2.5 rounded border border-[var(--border-hairline)] flex items-center gap-1 cursor-pointer"><Printer className="w-3.5 h-3.5" />{isAr ? 'طباعة' : 'Print'}</button>
+                  <button type="button" onClick={() => setStmtCustomerId(null)} className="h-8 w-8 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+                </div>
+              </div>
+              <div className="overflow-y-auto p-4">
+                {rows.length === 0 ? (
+                  <div className="py-8 text-center text-[var(--text-muted)]">{isAr ? 'لا توجد حركات مسجلة لهذا العميل بعد.' : 'No transactions recorded for this customer yet.'}</div>
+                ) : (
+                  <table className="w-full border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                        <th className="py-2 px-2 text-start">{isAr ? 'التاريخ' : 'Date'}</th>
+                        <th className="py-2 px-2 text-start">{isAr ? 'المرجع' : 'Ref'}</th>
+                        <th className="py-2 px-2 text-start">{isAr ? 'البيان' : 'Description'}</th>
+                        <th className="py-2 px-2 text-end">{isAr ? 'مدين' : 'Debit'}</th>
+                        <th className="py-2 px-2 text-end">{isAr ? 'دائن' : 'Credit'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {rows.map((r, i) => (
+                        <tr key={i}>
+                          <td className="py-2 px-2 font-mono text-[var(--text-muted)]" dir="ltr">{r.date.slice(0, 10)}</td>
+                          <td className="py-2 px-2 font-mono" dir="ltr">{r.ref}</td>
+                          <td className="py-2 px-2">{r.desc}</td>
+                          <td className="py-2 px-2 font-mono tabular-nums text-end" dir="ltr">{r.debitMinor > 0 ? formatMoneyMinor(r.debitMinor) : '—'}</td>
+                          <td className="py-2 px-2 font-mono tabular-nums text-end text-[#16A34A]" dir="ltr">{r.creditMinor > 0 ? formatMoneyMinor(r.creditMinor) : '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+}
+
+export function SuppliersView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const suppliers = state.suppliers.filter((s) => s.orgId === orgId);
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [payDraft, setPayDraft] = useState<Record<string, string>>({});
+  const [payMethod, setPayMethod] = useState<'cash' | 'bank'>('bank');
+  const [stmtSupplierId, setStmtSupplierId] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const payments = (state.vouchers ?? []).filter((v) => v.orgId === orgId && v.type === 'supplier_payment');
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    onUpdateState(await addSupplier(state, { orgId, branchId, actor, name, phone, creditDays: 30 }));
+    setName(''); setPhone('');
+  };
+  return (
+    <div className="space-y-4">
+      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
+        <input required value={name} onChange={(e) => setName(e.target.value)} placeholder={isAr ? 'اسم المورد *' : 'Supplier Name *'} className="h-9 px-3 flex-1 min-w-[200px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={isAr ? 'الهاتف' : 'Phone'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة مورد' : 'Add Supplier'}</button>
+      </form>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-2">
+          <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as 'cash' | 'bank')} className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)]">
+            <option value="bank">{isAr ? 'السداد عبر: البنك (1020)' : 'Pay via: Bank (1020)'}</option>
+            <option value="cash">{isAr ? 'السداد عبر: الصندوق النقدي (1010)' : 'Pay via: Cashbox (1010)'}</option>
+          </select>
+          <button
+            type="button"
+            onClick={() =>
+              generateCsvDownload(
+                'suppliers.csv',
+                ['Supplier', 'Phone', 'Credit Days', 'Payable Balance SDG'],
+                suppliers.map((s) => [s.name, s.phone, s.creditDays, (s.balanceMinor / 100).toFixed(2)])
+              )
+            }
+            className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium flex items-center gap-1 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            CSV
+          </button>
+        </div>
+        {feedback && <span className={feedback.ok ? 'text-[#16A34A] font-medium' : 'text-[#DC2626] font-medium'}>{feedback.text}</span>}
+      </div>
+      <section className="surface-panel rounded-lg overflow-hidden">
+        <table className="w-full text-xs border-collapse">
+          <thead>
+            <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+              <th className="py-2.5 px-4 text-start">{isAr ? 'المورد' : 'Supplier'}</th>
+              <th className="py-2.5 px-4 text-start">{isAr ? 'الهاتف' : 'Phone'}</th>
+              <th className="py-2.5 px-4 text-end">{isAr ? 'الرصيد الدائن (AP)' : 'Payable Balance'}</th>
+              <th className="py-2.5 px-4 text-end">{isAr ? 'سند صرف' : 'Pay'}</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--border-hairline)]">
+            {suppliers.map((s) => (
+              <tr key={s.id}>
+                <td className="py-2.5 px-4 font-semibold">{s.name}</td>
+                <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{s.phone}</td>
+                <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">{formatMoneyMinor(s.balanceMinor)}</td>
+                <td className="py-2.5 px-4 text-end whitespace-nowrap">
+                  <div className="inline-flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setStmtSupplierId(s.id)}
+                      className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      {isAr ? 'كشف' : 'Statement'}
+                    </button>
+                    {s.balanceMinor > 0 && (
+                      <>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder={(s.balanceMinor / 100).toFixed(2)}
+                          value={payDraft[s.id] ?? ''}
+                          onChange={(e) => setPayDraft({ ...payDraft, [s.id]: e.target.value })}
+                          className="h-7 w-24 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+                          dir="ltr"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const raw = payDraft[s.id];
+                            const amtMinor = raw ? Math.round(Number(raw) * 100) : s.balanceMinor;
+                            const res = await paySupplierBalance(state, { orgId, branchId, actor, supplierId: s.id, amountMinor: amtMinor, method: payMethod });
+                            if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+                            onUpdateState(res.state);
+                            setPayDraft({ ...payDraft, [s.id]: '' });
+                            setFeedback({ ok: true, text: isAr ? 'تم سداد مستحقات المورد وترحيل سند الصرف.' : 'Supplier paid and AP voucher posted.' });
+                          }}
+                          className="h-7 px-2.5 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer"
+                        >
+                          {isAr ? 'سداد' : 'Pay'}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+      {payments.length > 0 && (
+        <section className="surface-panel rounded-lg overflow-hidden">
+          <div className="px-4 py-2 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-semibold">
+            {isAr ? 'سندات سداد الموردين الأخيرة' : 'Recent Supplier Payments'}
+          </div>
+          <div className="divide-y divide-[var(--border-hairline)] text-xs">
+            {payments.slice(0, 5).map((v) => (
+              <div key={v.id} className="px-4 py-2 flex justify-between font-mono" dir="ltr">
+                <span>{v.voucherNo} · {v.counterpartyName} ({v.paymentMethod})</span>
+                <span className="font-semibold text-[#DC2626]">{formatMoneyMinor(v.amountMinor)}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+      {stmtSupplierId && (() => {
+        const sup = suppliers.find((x) => x.id === stmtSupplierId);
+        if (!sup) return null;
+        const rows = [
+          ...state.purchases
+            .filter((p) => p.orgId === orgId && p.supplierId === sup.id)
+            .map((p) => ({
+              date: p.createdAt,
+              ref: p.invoiceNo,
+              desc: `${isAr ? 'فاتورة مشتريات' : 'Purchase Invoice'} (${p.paymentMethod})`,
+              debitMinor: 0,
+              creditMinor: p.paymentMethod === 'credit' ? p.totalMinor : 0,
+            })),
+          ...(state.purchaseReturns ?? [])
+            .filter((r) => r.orgId === orgId && r.supplierId === sup.id)
+            .map((r) => ({
+              date: r.createdAt,
+              ref: r.returnNo,
+              desc: isAr ? 'مرتجع مشتريات' : 'Purchase Return',
+              debitMinor: r.refundTotalMinor,
+              creditMinor: 0,
+            })),
+          ...payments
+            .filter((v) => v.counterpartyName === sup.name)
+            .map((v) => ({
+              date: v.createdAt,
+              ref: v.voucherNo,
+              desc: `${isAr ? 'سند سداد' : 'Supplier Payment'} (${v.paymentMethod})`,
+              debitMinor: v.amountMinor,
+              creditMinor: 0,
+            })),
+        ].sort((a, b) => a.date.localeCompare(b.date));
+        return (
+          <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setStmtSupplierId(null)}>
+            <div className="surface-panel rounded-lg max-w-2xl w-full max-h-[82vh] flex flex-col overflow-hidden text-xs" onClick={(e) => e.stopPropagation()}>
+              <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-bold">{isAr ? `كشف حساب مورد: ${sup.name}` : `Supplier Statement: ${sup.name}`}</div>
+                  <div className="font-mono text-[var(--text-muted)]" dir="ltr">{isAr ? 'الرصيد الدائن (AP):' : 'Payable Balance:'} {formatMoneyMinor(sup.balanceMinor)}</div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => generateCsvDownload(`statement_${sup.name}.csv`, ['Date', 'Ref', 'Description', 'Debit SDG', 'Credit SDG'], rows.map((r) => [r.date, r.ref, r.desc, (r.debitMinor / 100).toFixed(2), (r.creditMinor / 100).toFixed(2)]))}
+                    className="h-8 px-2.5 rounded border border-[var(--border-hairline)] flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />CSV
+                  </button>
+                  <button type="button" onClick={() => window.print()} className="h-8 px-2.5 rounded border border-[var(--border-hairline)] flex items-center gap-1 cursor-pointer"><Printer className="w-3.5 h-3.5" />{isAr ? 'طباعة' : 'Print'}</button>
+                  <button type="button" onClick={() => setStmtSupplierId(null)} className="h-8 w-8 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+                </div>
+              </div>
+              <div className="overflow-y-auto p-4">
+                {rows.length === 0 ? (
+                  <div className="py-8 text-center text-[var(--text-muted)]">{isAr ? 'لا توجد حركات مسجلة لهذا المورد بعد.' : 'No transactions recorded for this supplier yet.'}</div>
+                ) : (
+                  <table className="w-full border-collapse">
+                    <thead>
+                      <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                        <th className="py-2 px-2 text-start">{isAr ? 'التاريخ' : 'Date'}</th>
+                        <th className="py-2 px-2 text-start">{isAr ? 'المرجع' : 'Ref'}</th>
+                        <th className="py-2 px-2 text-start">{isAr ? 'البيان' : 'Description'}</th>
+                        <th className="py-2 px-2 text-end">{isAr ? 'مدين (سداد/مرتجع)' : 'Debit'}</th>
+                        <th className="py-2 px-2 text-end">{isAr ? 'دائن (شراء)' : 'Credit'}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-hairline)]">
+                      {rows.map((r, i) => (
+                        <tr key={i}>
+                          <td className="py-2 px-2 font-mono text-[var(--text-muted)]" dir="ltr">{r.date.slice(0, 10)}</td>
+                          <td className="py-2 px-2 font-mono" dir="ltr">{r.ref}</td>
+                          <td className="py-2 px-2">{r.desc}</td>
+                          <td className="py-2 px-2 font-mono tabular-nums text-end text-[#16A34A]" dir="ltr">{r.debitMinor > 0 ? formatMoneyMinor(r.debitMinor) : '—'}</td>
+                          <td className="py-2 px-2 font-mono tabular-nums text-end" dir="ltr">{r.creditMinor > 0 ? formatMoneyMinor(r.creditMinor) : '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+}
+
+export function PrescriptionsView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const rxs = state.prescriptions.filter((r) => r.orgId === orgId);
+  const products = state.products.filter((p) => p.orgId === orgId);
+  const [patient, setPatient] = useState('');
+  const [doctor, setDoctor] = useState('');
+  const [productId, setProductId] = useState(products[0]?.id ?? '');
+  const [dosageNote, setDosageNote] = useState('');
+  const [rxFilter, setRxFilter] = useState<'all' | 'pending' | 'dispensed'>('all');
+  const [rxQuery, setRxQuery] = useState('');
+  const [labelRxId, setLabelRxId] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!patient.trim()) return;
+    onUpdateState(await addPrescription(state, { orgId, branchId, actor, patientName: patient, doctorName: doctor || '-', productId: productId || products[0]?.id || '', qty: 1, dosageNote: dosageNote.trim() || (isAr ? 'حسب إرشادات الطبيب' : 'As directed') }));
+    setPatient(''); setDoctor(''); setDosageNote('');
+  };
+
+  const handleDispense = async (rxId: string, prodId: string, qty: number) => {
+    const res = await postSaleTransaction(state, { orgId, branchId, actor, customerId: null, paymentMethod: 'cash', items: [{ productId: prodId, qty }], prescriptionId: rxId });
+    if (!res.ok) { setErr(res.error); return; }
+    setErr(null);
+    onUpdateState(res.state);
+  };
+
+  const visibleRxs = rxs.filter((r) => {
+    const matchStatus = rxFilter === 'all' || r.status === rxFilter;
+    const rq = rxQuery.trim().toLowerCase();
+    const matchQ = !rq || r.rxNo.toLowerCase().includes(rq) || r.patientName.toLowerCase().includes(rq) || r.doctorName.toLowerCase().includes(rq);
+    return matchStatus && matchQ;
+  });
+  const printedRx = labelRxId ? rxs.find((x) => x.id === labelRxId) : null;
+
+  return (
+    <div className="space-y-4">
+      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
+        <input required value={patient} onChange={(e) => setPatient(e.target.value)} placeholder={isAr ? 'اسم المريض *' : 'Patient Name *'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <input value={doctor} onChange={(e) => setDoctor(e.target.value)} placeholder={isAr ? 'الطبيب المعالج' : 'Doctor Name'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <select value={productId} onChange={(e) => setProductId(e.target.value)} className="h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+          {products.map((p) => <option key={p.id} value={p.id}>{isAr ? p.tradeNameAr : p.tradeNameEn}</option>)}
+        </select>
+        <input value={dosageNote} onChange={(e) => setDosageNote(e.target.value)} placeholder={isAr ? 'إرشادات الجرعة (مثلاً: قرص كل 8 ساعات)' : 'Dosage directions'} className="h-9 px-3 flex-1 min-w-[160px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'تسجيل وصفة' : 'Record Rx'}</button>
+        {err && <div className="w-full text-[#DC2626]">{err}</div>}
+      </form>
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <input type="search" value={rxQuery} onChange={(e) => setRxQuery(e.target.value)} placeholder={isAr ? 'بحث برقم الوصفة أو المريض أو الطبيب...' : 'Search Rx no, patient, doctor...'} className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] w-60" />
+        <select value={rxFilter} onChange={(e) => setRxFilter(e.target.value as typeof rxFilter)} className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)]">
+          <option value="all">{isAr ? 'جميع الحالات' : 'All Status'}</option>
+          <option value="pending">{isAr ? 'بانتظار الصرف' : 'Pending'}</option>
+          <option value="dispensed">{isAr ? 'تم الصرف' : 'Dispensed'}</option>
+        </select>
+      </div>
+      <section className="surface-panel rounded-lg overflow-hidden">
+        <table className="w-full text-xs border-collapse">
+          <tbody className="divide-y divide-[var(--border-hairline)]">
+            {visibleRxs.map((r) => {
+              const p = products.find((x) => x.id === r.productId);
+              return (
+                <tr key={r.id}>
+                  <td className="py-3 px-4 font-mono font-semibold" dir="ltr">{r.rxNo}</td>
+                  <td className="py-3 px-4">
+                    <div className="font-semibold">{r.patientName}</div>
+                    <div className="text-[var(--text-muted)]">{r.doctorName} · {isAr ? p?.tradeNameAr : p?.tradeNameEn} · {r.dosageNote}</div>
+                  </td>
+                  <td className="py-3 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
+                    <button type="button" onClick={() => setLabelRxId(r.id)} className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer">
+                      <Printer className="w-3.5 h-3.5" />
+                      {isAr ? 'ملصق جرعة' : 'Rx Label'}
+                    </button>
+                    {r.status === 'pending' ? (
+                      <button type="button" onClick={() => handleDispense(r.id, r.productId, r.qty)} className="h-8 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
+                        {isAr ? 'صرف (POS)' : 'Dispense'}
+                      </button>
+                    ) : (
+                      <span className="font-mono text-[#16A34A]">{isAr ? 'تم الصرف' : 'dispensed'}</span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </section>
+      {printedRx && (() => {
+        const prod = products.find((x) => x.id === printedRx.productId);
+        return (
+          <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setLabelRxId(null)}>
+            <div className="surface-panel rounded-lg max-w-sm w-full p-5 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
+              <div className="bg-white text-black border border-neutral-300 rounded p-4 space-y-2">
+                <div className="flex justify-between font-mono text-[10px] border-b border-neutral-200 pb-1">
+                  <span>{printedRx.rxNo}</span>
+                  <span>{printedRx.createdAt.slice(0, 10)}</span>
+                </div>
+                <div className="text-sm font-bold">{printedRx.patientName}</div>
+                <div className="font-semibold">{prod ? (isAr ? prod.tradeNameAr : prod.tradeNameEn) : printedRx.productId} ({printedRx.qty})</div>
+                <div className="border-t border-neutral-200 pt-2 text-[12px] font-medium">{printedRx.dosageNote}</div>
+                <div className="text-[10px] text-neutral-600">{isAr ? 'الطبيب:' : 'Dr.'} {printedRx.doctorName}</div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button type="button" onClick={() => window.print()} className="h-8 px-3 rounded border border-[var(--border-hairline)] flex items-center gap-1 cursor-pointer"><Printer className="w-3.5 h-3.5" />{isAr ? 'طباعة' : 'Print'}</button>
+                <button type="button" onClick={() => setLabelRxId(null)} className="h-8 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إغلاق' : 'Close'}</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+}
+
+export function OrganizationsView({ state, language, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const [nameAr, setNameAr] = useState('');
+  const [nameEn, setNameEn] = useState('');
+  const [tier, setTier] = useState<'monthly' | 'annual' | 'lifetime'>('annual');
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!nameAr.trim()) return;
+    onUpdateState(await addOrganization(state, { nameAr, nameEn: nameEn || nameAr, licenseTier: tier, maxBranches: 5, actor }));
+    setNameAr(''); setNameEn('');
+  };
+
+  return (
+    <div className="space-y-4">
+      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
+        <input required value={nameAr} onChange={(e) => setNameAr(e.target.value)} placeholder={isAr ? 'اسم المؤسسة بالعربية *' : 'Organization Arabic Name *'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <input value={nameEn} onChange={(e) => setNameEn(e.target.value)} placeholder={isAr ? 'الاسم الإنجليزي' : 'English Name'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <select value={tier} onChange={(e) => setTier(e.target.value as 'monthly' | 'annual' | 'lifetime')} className="h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+          <option value="monthly">Monthly</option>
+          <option value="annual">Annual</option>
+          <option value="lifetime">Lifetime</option>
+        </select>
+        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إنشاء مؤسسة معزولة' : 'Add Org'}</button>
+      </form>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {state.organizations.map((org) => {
+          const bCount = state.branches.filter((b) => b.orgId === org.id).length;
+          const uCount = state.employees.filter((e) => e.orgId === org.id).length;
+          return (
+            <div key={org.id} className="surface-panel rounded-lg p-5 space-y-2">
+              <h3 className="text-base font-semibold">{isAr ? org.nameAr : org.nameEn}</h3>
+              <div className="text-xs font-mono text-[var(--text-muted)]" dir="ltr">
+                {org.defaultCurrency} · {org.licenseTier} · Branches: {bCount}/{org.maxBranches} · Users: {uCount}/{org.maxUsers}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function BranchesView({ state, language, orgId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const branches = state.branches.filter((b) => b.orgId === orgId);
+  const [code, setCode] = useState('');
+  const [nameAr, setNameAr] = useState('');
+  const [city, setCity] = useState('Khartoum');
+  const [err, setErr] = useState<string | null>(null);
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!code.trim() || !nameAr.trim()) return;
+    const res = await addBranchLicensed(state, { orgId, code, nameAr, nameEn: nameAr, city, actor });
+    if (!res.ok) { setErr(res.error); return; }
+    onUpdateState(res.state);
+    setCode(''); setNameAr(''); setErr(null);
+  };
+
+  return (
+    <div className="space-y-4">
+      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
+        <input required value={code} onChange={(e) => setCode(e.target.value)} placeholder="Code (e.g. MDN-03)" className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        <input required value={nameAr} onChange={(e) => setNameAr(e.target.value)} placeholder={isAr ? 'اسم الفرع *' : 'Branch Name *'} className="h-9 px-3 flex-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <input value={city} onChange={(e) => setCity(e.target.value)} placeholder={isAr ? 'المدينة' : 'City'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة فرع' : 'Add Branch'}</button>
+        {err && <div className="w-full text-[#DC2626] font-medium">{err}</div>}
+      </form>
+      <section className="surface-panel rounded-lg overflow-hidden">
+        <table className="w-full text-xs border-collapse">
+          <tbody className="divide-y divide-[var(--border-hairline)]">
+            {branches.map((br) => (
+              <tr key={br.id}>
+                <td className="py-3 px-4 font-mono font-semibold" dir="ltr">{br.code}</td>
+                <td className="py-3 px-4 font-medium">{isAr ? br.nameAr : br.nameEn}</td>
+                <td className="py-3 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{br.branchDbId}</td>
+                <td className="py-3 px-4 text-end text-[#16A34A]">{isAr ? 'نشط' : 'Active'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+    </div>
+  );
+}
+
+export function EmployeesView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+  const isAr = language === 'ar';
+  const emps = state.employees.filter((e) => e.orgId === orgId);
+  const [fullName, setFullName] = useState('');
+  const [username, setUsername] = useState('');
+  const [roleId, setRoleId] = useState<RoleId>('pharmacist');
+  const [pin, setPin] = useState('1234');
+  const [pinDraft, setPinDraft] = useState<Record<string, string>>({});
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fullName.trim() || !username.trim()) return;
+    const res = await addEmployeeLicensed(state, { orgId, branchId, username, fullName, roleId, phone: '-', pin, actor });
+    if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+    onUpdateState(res.state);
+    setFullName(''); setUsername(''); setPin('1234');
+    setFeedback({ ok: true, text: isAr ? 'تمت إضافة الموظف وتشفير رمز الدخول (SHA-256).' : 'Employee added with salted SHA-256 PIN hash.' });
+  };
+
+  return (
+    <div className="space-y-4">
+      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
+        <input required value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder={isAr ? 'الاسم الكامل *' : 'Full Name *'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <input required value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Username *" className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        <input required type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="PIN (4+)" className="h-9 w-24 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        <select value={roleId} onChange={(e) => setRoleId(e.target.value as RoleId)} className="h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+          {ROLES.map((r) => <option key={r.id} value={r.id}>{r.label[language]}</option>)}
+        </select>
+        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة موظف' : 'Add Staff'}</button>
+        {feedback && <div className={`w-full font-medium ${feedback.ok ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>{feedback.text}</div>}
+      </form>
+      <section className="surface-panel rounded-lg overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs border-collapse">
+            <tbody className="divide-y divide-[var(--border-hairline)]">
+              {emps.map((emp) => (
+                <tr key={emp.id}>
+                  <td className="py-3 px-4 font-semibold">{emp.fullName}</td>
+                  <td className="py-3 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{emp.username}</td>
+                  <td className="py-3 px-4">{ROLES.find((r) => r.id === emp.roleId)?.label[language]}</td>
+                  <td className={`py-3 px-4 font-medium ${emp.isActive ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
+                    {emp.isActive ? (isAr ? 'نشط' : 'Active') : (isAr ? 'معطل' : 'Inactive')}
+                  </td>
+                  <td className="py-3 px-4 text-end whitespace-nowrap space-x-2 rtl:space-x-reverse">
+                    <input
+                      type="password"
+                      placeholder="PIN"
+                      value={pinDraft[emp.id] ?? ''}
+                      onChange={(e) => setPinDraft({ ...pinDraft, [emp.id]: e.target.value })}
+                      className="h-7 w-16 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+                      dir="ltr"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await updateEmployeeSecurity(state, { orgId, branchId, actor, employeeId: emp.id, newPin: pinDraft[emp.id] ?? '' });
+                        if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+                        onUpdateState(res.state);
+                        setPinDraft({ ...pinDraft, [emp.id]: '' });
+                        setFeedback({ ok: true, text: isAr ? `تم تحديث رمز الدخول لـ ${emp.username}.` : `PIN updated for ${emp.username}.` });
+                      }}
+                      className="text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      {isAr ? 'تعيين رمز' : 'Set PIN'}
+                    </button>
+                    {emp.username !== actor && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await updateEmployeeSecurity(state, { orgId, branchId, actor, employeeId: emp.id, isActive: !emp.isActive });
+                          if (res.ok) onUpdateState(res.state);
+                        }}
+                        className="text-[var(--text-secondary)] hover:underline cursor-pointer"
+                      >
+                        {emp.isActive ? (isAr ? 'تعطيل' : 'Disable') : (isAr ? 'تفعيل' : 'Enable')}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,25 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# SQLite local databases & journals
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Rust / Tauri build outputs
+src-tauri/target/
+
+# Signing keys & certificates
+*.pfx
+*.p12
+*.key
+*.pem
+

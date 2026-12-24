@@ -1,0 +1,6 @@
+{
+  "name": "Pharmacy Chain ERP",
+  "description": "Windows desktop-first multi-organization pharmacy chain ERP architecture and Phase 0 specification workbench with Arabic RTL, English LTR, light and dark themes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

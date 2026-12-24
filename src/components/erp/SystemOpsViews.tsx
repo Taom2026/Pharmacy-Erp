@@ -1,0 +1,1113 @@
+import { useState } from 'react';
+import { Activity, Download, HardDrive, Keyboard, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload } from 'lucide-react';
+import { BrandLogo } from '../BrandLogo';
+import { PharmacyBranding, resolveBrandName } from '../../store/brandingStore';
+import {
+  formatMoneyMinor,
+  generateCsvDownload,
+  isNativeTauriRuntime,
+  nativeDbBackupSnapshot,
+  nativeDbHealthCheck,
+  nativeListPrinters,
+} from '../../bridge/desktopBridge';
+import {
+  computeAccountBalanceMinor,
+  resetErpState,
+  restoreErpStateFromJson,
+  runOutboxSync,
+  runSystemIntegrityAudit,
+  SystemIntegrityReport,
+  verifyAuditChain,
+} from '../../store/erpStore';
+import { ErpState, Language, Theme } from '../../types/erp';
+
+interface ReportsProps {
+  state: ErpState;
+  language: Language;
+  orgId: string;
+}
+
+type ReportTab = 'trial_balance' | 'income_statement' | 'balance_sheet' | 'inventory_valuation' | 'analytics';
+
+export function ReportsView({ state, language, orgId }: ReportsProps) {
+  const isAr = language === 'ar';
+  const [activeTab, setActiveTab] = useState<ReportTab>('trial_balance');
+  const accounts = state.accounts.filter((a) => a.orgId === orgId);
+
+  // 1. Trial Balance
+  const trialRows = accounts.map((acc) => {
+    const bal = computeAccountBalanceMinor(state, acc.id);
+    return { acc, debitMinor: bal.debitMinor, creditMinor: bal.creditMinor };
+  });
+  const sumDebit = trialRows.reduce((s, r) => s + r.debitMinor, 0);
+  const sumCredit = trialRows.reduce((s, r) => s + r.creditMinor, 0);
+  const balanced = sumDebit === sumCredit;
+
+  // 2. Income Statement (P&L)
+  const revenueAccounts = accounts.filter((a) => a.type === 'revenue');
+  const cogsAccounts = accounts.filter((a) => a.code === '5010');
+  const opexAccounts = accounts.filter((a) => a.type === 'expense' && a.code !== '5010');
+
+  const sumNet = (list: typeof accounts) =>
+    list.reduce((sum, acc) => sum + computeAccountBalanceMinor(state, acc.id).netMinor, 0);
+
+  const revenueMinor = sumNet(revenueAccounts);
+  const cogsMinor = sumNet(cogsAccounts);
+  const grossProfitMinor = revenueMinor - cogsMinor;
+  const opexMinor = sumNet(opexAccounts);
+  const netProfitMinor = grossProfitMinor - opexMinor;
+  const grossMarginPct = revenueMinor > 0 ? ((grossProfitMinor / revenueMinor) * 100).toFixed(1) : '0.0';
+  const netMarginPct = revenueMinor > 0 ? ((netProfitMinor / revenueMinor) * 100).toFixed(1) : '0.0';
+
+  const pnlRows = [
+    {
+      section: isAr ? 'الإيرادات (4010)' : 'Sales Revenue (4010)',
+      amountMinor: revenueMinor,
+      strong: false,
+    },
+    {
+      section: isAr ? 'تكلفة البضاعة المباعة (5010)' : 'Cost of Goods Sold (5010)',
+      amountMinor: -cogsMinor,
+      strong: false,
+    },
+    {
+      section: isAr ? `مجمل الربح (هامش ${grossMarginPct}%)` : `Gross Profit (${grossMarginPct}% margin)`,
+      amountMinor: grossProfitMinor,
+      strong: true,
+    },
+    {
+      section: isAr ? 'المصروفات التشغيلية وفروقات الصندوق (5100+)' : 'Operating Expenses & Cash Variance (5100+)',
+      amountMinor: -opexMinor,
+      strong: false,
+    },
+    {
+      section: isAr ? `صافي الربح (هامش ${netMarginPct}%)` : `Net Profit (${netMarginPct}% margin)`,
+      amountMinor: netProfitMinor,
+      strong: true,
+    },
+  ];
+
+  // 3. Inventory Valuation & Near-Expiry Risk
+  const todayMs = new Date().setHours(0, 0, 0, 0);
+  const productMap = new Map(state.products.filter((p) => p.orgId === orgId).map((p) => [p.id, p]));
+  const branchMap = new Map(state.branches.filter((b) => b.orgId === orgId).map((b) => [b.id, b]));
+  const valRows = state.batches
+    .filter((b) => b.orgId === orgId && b.qty > 0)
+    .map((b) => {
+      const prod = productMap.get(b.productId);
+      const branch = branchMap.get(b.branchId);
+      const expiryMs = new Date(`${b.expiryDate}T00:00:00`).getTime();
+      const daysLeft = Number.isFinite(expiryMs) ? Math.ceil((expiryMs - todayMs) / 86_400_000) : 9999;
+      const costValueMinor = b.qty * b.unitCostMinor;
+      const retailPriceMinor = prod?.salePriceMinor ?? b.unitCostMinor;
+      const retailValueMinor = b.qty * retailPriceMinor;
+      const risk: 'expired' | 'near_expiry' | 'healthy' =
+        daysLeft < 0 ? 'expired' : daysLeft <= 90 ? 'near_expiry' : 'healthy';
+      return {
+        batch: b,
+        productName: prod ? (isAr ? prod.tradeNameAr : prod.tradeNameEn) : b.productId,
+        branchCode: branch?.code ?? b.branchId,
+        daysLeft,
+        costValueMinor,
+        retailValueMinor,
+        risk,
+      };
+    })
+    .sort((a, b) => a.daysLeft - b.daysLeft);
+
+  const totalUnits = valRows.reduce((s, r) => s + r.batch.qty, 0);
+  const totalCostMinor = valRows.reduce((s, r) => s + r.costValueMinor, 0);
+  const totalRetailMinor = valRows.reduce((s, r) => s + r.retailValueMinor, 0);
+  const expiringRows = valRows.filter((r) => r.risk === 'expired' || r.risk === 'near_expiry');
+  const expiringCostMinor = expiringRows.reduce((s, r) => s + r.costValueMinor, 0);
+
+  // 4. Balance Sheet (Assets = Liabilities + Equity + Net Profit)
+  const assetAccounts = accounts.filter((a) => a.type === 'asset');
+  const liabilityAccounts = accounts.filter((a) => a.type === 'liability');
+  const equityAccounts = accounts.filter((a) => a.type === 'equity');
+  const totalAssetsMinor = sumNet(assetAccounts);
+  const totalLiabilitiesMinor = sumNet(liabilityAccounts);
+  const totalBaseEquityMinor = sumNet(equityAccounts);
+  const totalEquityWithProfitMinor = totalBaseEquityMinor + netProfitMinor;
+  const bsBalanced = totalAssetsMinor === totalLiabilitiesMinor + totalEquityWithProfitMinor;
+
+  // 5. Sales & Branch Analytics
+  const orgSales = state.sales.filter((s) => s.orgId === orgId);
+  const orgBranches = state.branches.filter((b) => b.orgId === orgId);
+  const branchSalesTotals = orgBranches.map((br) => {
+    const list = orgSales.filter((s) => s.branchId === br.id);
+    return {
+      branch: br,
+      count: list.length,
+      totalMinor: list.reduce((s, inv) => s + inv.totalMinor, 0),
+    };
+  });
+  const maxBranchSales = Math.max(1, ...branchSalesTotals.map((x) => x.totalMinor));
+  const totalSalesAllMinor = orgSales.reduce((s, inv) => s + inv.totalMinor, 0);
+  const paymentBreakdown = (['cash', 'bank', 'credit'] as const).map((method) => {
+    const list = orgSales.filter((s) => s.paymentMethod === method);
+    const totalMinor = list.reduce((s, inv) => s + inv.totalMinor, 0);
+    return { method, count: list.length, totalMinor };
+  });
+  const topProductsMap = new Map<string, { name: string; qty: number; revenueMinor: number }>();
+  for (const inv of orgSales) {
+    for (const line of inv.lines) {
+      const prev = topProductsMap.get(line.productId) ?? { name: line.productName, qty: 0, revenueMinor: 0 };
+      prev.qty += line.qty;
+      prev.revenueMinor += line.lineTotalMinor;
+      topProductsMap.set(line.productId, prev);
+    }
+  }
+  const topProducts = Array.from(topProductsMap.values()).sort((a, b) => b.revenueMinor - a.revenueMinor).slice(0, 8);
+
+  const tabs: { id: ReportTab; label: string }[] = [
+    { id: 'trial_balance', label: isAr ? 'ميزان المراجعة' : 'Trial Balance' },
+    { id: 'income_statement', label: isAr ? 'قائمة الدخل (P&L)' : 'Income Statement (P&L)' },
+    { id: 'balance_sheet', label: isAr ? 'الميزانية العمومية' : 'Balance Sheet' },
+    { id: 'inventory_valuation', label: isAr ? 'تقييم المخزون والانتهاء' : 'Inventory Valuation' },
+    { id: 'analytics', label: isAr ? 'تحليل المبيعات والفروع' : 'Sales Analytics' },
+  ];
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
+        <div className="flex flex-wrap items-center gap-1">
+          {tabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setActiveTab(tab.id)}
+              className={`h-8 px-3 rounded text-xs font-medium cursor-pointer transition-colors ${
+                activeTab === tab.id
+                  ? 'bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--surface-subtle)]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={() => window.print()}
+          className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+        >
+          <Printer className="w-3.5 h-3.5" />
+          {isAr ? 'طباعة التقرير' : 'Print'}
+        </button>
+      </div>
+
+      {activeTab === 'trial_balance' && (
+        <section className="surface-panel rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">{isAr ? 'ميزان المراجعة (Trial Balance)' : 'Trial Balance'}</h2>
+              <div className={`text-xs font-medium ${balanced ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
+                {balanced
+                  ? isAr ? 'متوازن · إجمالي المدين يساوي إجمالي الدائن' : 'Balanced · Debits equal Credits'
+                  : isAr ? 'غير متوازن' : 'Out of balance'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                generateCsvDownload(
+                  'trial_balance.csv',
+                  ['Account Code', 'Arabic Name', 'English Name', 'Debit SDG', 'Credit SDG'],
+                  trialRows.map((r) => [
+                    r.acc.code,
+                    r.acc.nameAr,
+                    r.acc.nameEn,
+                    (r.debitMinor / 100).toFixed(2),
+                    (r.creditMinor / 100).toFixed(2),
+                  ])
+                )
+              }
+              className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {isAr ? 'تصدير CSV' : 'Export CSV'}
+            </button>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الحساب' : 'Account'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'مدين (Debit)' : 'Debit'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'دائن (Credit)' : 'Credit'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {trialRows.map((r) => (
+                  <tr key={r.acc.id}>
+                    <td className="py-2.5 px-4 font-medium">
+                      <span className="font-mono text-[var(--text-muted)] me-2" dir="ltr">{r.acc.code}</span>
+                      {isAr ? r.acc.nameAr : r.acc.nameEn}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-end" dir="ltr">{formatMoneyMinor(r.debitMinor)}</td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-end" dir="ltr">{formatMoneyMinor(r.creditMinor)}</td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr className="border-t border-[var(--border-strong)] bg-[var(--surface-subtle)] font-bold">
+                  <td className="py-2.5 px-4">{isAr ? 'الإجمالي' : 'Totals'}</td>
+                  <td className="py-2.5 px-4 font-mono tabular-nums text-end" dir="ltr">{formatMoneyMinor(sumDebit)}</td>
+                  <td className="py-2.5 px-4 font-mono tabular-nums text-end" dir="ltr">{formatMoneyMinor(sumCredit)}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {activeTab === 'income_statement' && (
+        <section className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? 'إجمالي الإيرادات' : 'Revenue'}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums" dir="ltr">{formatMoneyMinor(revenueMinor)}</div>
+            </div>
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? 'تكلفة البضاعة المباعة' : 'COGS'}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums" dir="ltr">{formatMoneyMinor(cogsMinor)}</div>
+            </div>
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? `مجمل الربح (${grossMarginPct}%)` : `Gross Profit (${grossMarginPct}%)`}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums text-[var(--accent)]" dir="ltr">{formatMoneyMinor(grossProfitMinor)}</div>
+            </div>
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? `صافي الربح (${netMarginPct}%)` : `Net Profit (${netMarginPct}%)`}</div>
+              <div className={`mt-1 text-base font-bold font-mono tabular-nums ${netProfitMinor >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`} dir="ltr">
+                {formatMoneyMinor(netProfitMinor)}
+              </div>
+            </div>
+          </div>
+
+          <div className="surface-panel rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold">{isAr ? 'قائمة الدخل والأرباح والخسائر (P&L)' : 'Income Statement (Profit & Loss)'}</h2>
+                <div className="text-xs text-[var(--text-muted)]">
+                  {isAr ? 'محسوبة مباشرة من قيود اليومية المرحّلة بعملة SDG.' : 'Derived live from posted double-entry journals in SDG.'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  generateCsvDownload(
+                    'income_statement.csv',
+                    ['Line Item', 'Amount SDG'],
+                    pnlRows.map((r) => [r.section, (r.amountMinor / 100).toFixed(2)])
+                  )
+                }
+                className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {isAr ? 'تصدير CSV' : 'Export CSV'}
+              </button>
+            </div>
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'البند' : 'Line Item'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'المبلغ (SDG)' : 'Amount (SDG)'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {pnlRows.map((r) => (
+                  <tr key={r.section} className={r.strong ? 'bg-[var(--surface-subtle)] font-bold' : ''}>
+                    <td className="py-2.5 px-4">{r.section}</td>
+                    <td
+                      className={`py-2.5 px-4 font-mono tabular-nums text-end ${
+                        r.strong
+                          ? r.amountMinor >= 0
+                            ? 'text-[#16A34A]'
+                            : 'text-[#DC2626]'
+                          : ''
+                      }`}
+                      dir="ltr"
+                    >
+                      {formatMoneyMinor(r.amountMinor)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {activeTab === 'inventory_valuation' && (
+        <section className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? 'إجمالي الوحدات المتاحة' : 'Units in Stock'}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums" dir="ltr">{totalUnits.toLocaleString()}</div>
+            </div>
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? 'قيمة التكلفة (SDG)' : 'Total Cost Value'}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums" dir="ltr">{formatMoneyMinor(totalCostMinor)}</div>
+            </div>
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? 'القيمة البيعية المتوقعة' : 'Expected Retail Value'}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums text-[var(--accent)]" dir="ltr">{formatMoneyMinor(totalRetailMinor)}</div>
+            </div>
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">
+                {isAr ? `قريبة/منتهية ≤90 يوم (${expiringRows.length})` : `Near-Expiry / Expired ≤90d (${expiringRows.length})`}
+              </div>
+              <div className={`mt-1 text-base font-bold font-mono tabular-nums ${expiringCostMinor > 0 ? 'text-[#D97706]' : 'text-[#16A34A]'}`} dir="ltr">
+                {formatMoneyMinor(expiringCostMinor)}
+              </div>
+            </div>
+          </div>
+
+          <div className="surface-panel rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold">{isAr ? 'تقييم التشغيلات ومخاطر الصلاحية (FEFO)' : 'Batch Valuation & Near-Expiry Risk'}</h2>
+                <div className="text-xs text-[var(--text-muted)]">
+                  {isAr ? 'مرتّب حسب الأقرب لانتهاء الصلاحية عبر جميع فروع المؤسسة.' : 'Sorted by earliest expiry date across all organization branches.'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  generateCsvDownload(
+                    'inventory_valuation.csv',
+                    ['Branch', 'Product', 'Lot', 'Expiry Date', 'Days Left', 'Qty', 'Cost Value SDG', 'Retail Value SDG', 'Risk'],
+                    valRows.map((r) => [
+                      r.branchCode,
+                      r.productName,
+                      r.batch.lotNumber,
+                      r.batch.expiryDate,
+                      String(r.daysLeft),
+                      String(r.batch.qty),
+                      (r.costValueMinor / 100).toFixed(2),
+                      (r.retailValueMinor / 100).toFixed(2),
+                      r.risk,
+                    ])
+                  )
+                }
+                className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {isAr ? 'تصدير CSV' : 'Export CSV'}
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                    <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الفرع' : 'Branch'}</th>
+                    <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الصنف / التشغيلة' : 'Medicine / Lot'}</th>
+                    <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'تاريخ الانتهاء' : 'Expiry'}</th>
+                    <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الكمية' : 'Qty'}</th>
+                    <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'التكلفة' : 'Cost Value'}</th>
+                    <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'البيع المتوقع' : 'Retail Value'}</th>
+                    <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الحالة' : 'Status'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {valRows.map((r) => (
+                    <tr key={r.batch.id}>
+                      <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{r.branchCode}</td>
+                      <td className="py-2.5 px-4">
+                        <div className="font-medium">{r.productName}</div>
+                        <div className="font-mono text-[11px] text-[var(--text-muted)]" dir="ltr">{r.batch.lotNumber}</div>
+                      </td>
+                      <td className="py-2.5 px-4 font-mono whitespace-nowrap" dir="ltr">
+                        {r.batch.expiryDate} ({r.daysLeft}d)
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end" dir="ltr">{r.batch.qty}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end" dir="ltr">{formatMoneyMinor(r.costValueMinor)}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end" dir="ltr">{formatMoneyMinor(r.retailValueMinor)}</td>
+                      <td
+                        className={`py-2.5 px-4 font-medium whitespace-nowrap ${
+                          r.risk === 'expired'
+                            ? 'text-[#DC2626]'
+                            : r.risk === 'near_expiry'
+                              ? 'text-[#D97706]'
+                              : 'text-[#16A34A]'
+                        }`}
+                      >
+                        {r.risk === 'expired'
+                          ? isAr ? 'منتهي الصلاحية' : 'Expired'
+                          : r.risk === 'near_expiry'
+                            ? isAr ? 'قريب الانتهاء' : 'Near Expiry'
+                            : isAr ? 'سليم' : 'Healthy'}
+                      </td>
+                    </tr>
+                  ))}
+                  {valRows.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="py-6 px-4 text-center text-[var(--text-muted)]">
+                        {isAr ? 'لا توجد تشغيلات متاحة في المخزون حالياً.' : 'No active stock batches found.'}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      )}
+      {activeTab === 'balance_sheet' && (
+        <section className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? 'إجمالي الأصول' : 'Total Assets'}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums" dir="ltr">{formatMoneyMinor(totalAssetsMinor)}</div>
+            </div>
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? 'إجمالي الالتزامات (AP)' : 'Total Liabilities'}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums" dir="ltr">{formatMoneyMinor(totalLiabilitiesMinor)}</div>
+            </div>
+            <div className="surface-panel rounded-lg p-4">
+              <div className="text-[11px] text-[var(--text-muted)]">{isAr ? 'حقوق الملكية + صافي الربح' : 'Equity + Retained Net Profit'}</div>
+              <div className="mt-1 text-base font-bold font-mono tabular-nums text-[var(--accent)]" dir="ltr">{formatMoneyMinor(totalEquityWithProfitMinor)}</div>
+            </div>
+          </div>
+
+          <div className="surface-panel rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold">{isAr ? 'الميزانية العمومية (Balance Sheet)' : 'Balance Sheet'}</h2>
+                <div className={`text-xs font-medium ${bsBalanced ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
+                  {bsBalanced
+                    ? isAr ? 'متوازنة · الأصول = الالتزامات + حقوق الملكية' : 'Balanced · Assets = Liabilities + Equity'
+                    : isAr ? 'فرق في معادلة الميزانية' : 'Balance equation mismatch'}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  generateCsvDownload(
+                    'balance_sheet.csv',
+                    ['Category', 'Code', 'Account', 'Amount SDG'],
+                    [
+                      ...assetAccounts.map((a) => ['Asset', a.code, a.nameEn, (computeAccountBalanceMinor(state, a.id).netMinor / 100).toFixed(2)]),
+                      ...liabilityAccounts.map((a) => ['Liability', a.code, a.nameEn, (computeAccountBalanceMinor(state, a.id).netMinor / 100).toFixed(2)]),
+                      ...equityAccounts.map((a) => ['Equity', a.code, a.nameEn, (computeAccountBalanceMinor(state, a.id).netMinor / 100).toFixed(2)]),
+                      ['Equity', 'NET', 'Current Period Net Profit', (netProfitMinor / 100).toFixed(2)],
+                    ]
+                  )
+                }
+                className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {isAr ? 'تصدير CSV' : 'Export CSV'}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[var(--border-hairline)] text-xs">
+              <div className="p-4 space-y-2">
+                <div className="font-semibold text-sm border-b border-[var(--border-hairline)] pb-2">{isAr ? 'الأصول (Assets)' : 'Assets'}</div>
+                {assetAccounts.map((a) => (
+                  <div key={a.id} className="flex justify-between py-1">
+                    <span><span className="font-mono text-[var(--text-muted)] me-2" dir="ltr">{a.code}</span>{isAr ? a.nameAr : a.nameEn}</span>
+                    <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(computeAccountBalanceMinor(state, a.id).netMinor)}</span>
+                  </div>
+                ))}
+                <div className="flex justify-between pt-2 border-t border-[var(--border-strong)] font-bold">
+                  <span>{isAr ? 'إجمالي الأصول' : 'Total Assets'}</span>
+                  <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(totalAssetsMinor)}</span>
+                </div>
+              </div>
+              <div className="p-4 space-y-2">
+                <div className="font-semibold text-sm border-b border-[var(--border-hairline)] pb-2">{isAr ? 'الالتزامات وحقوق الملكية' : 'Liabilities & Equity'}</div>
+                {liabilityAccounts.map((a) => (
+                  <div key={a.id} className="flex justify-between py-1">
+                    <span><span className="font-mono text-[var(--text-muted)] me-2" dir="ltr">{a.code}</span>{isAr ? a.nameAr : a.nameEn}</span>
+                    <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(computeAccountBalanceMinor(state, a.id).netMinor)}</span>
+                  </div>
+                ))}
+                {equityAccounts.map((a) => (
+                  <div key={a.id} className="flex justify-between py-1">
+                    <span><span className="font-mono text-[var(--text-muted)] me-2" dir="ltr">{a.code}</span>{isAr ? a.nameAr : a.nameEn}</span>
+                    <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(computeAccountBalanceMinor(state, a.id).netMinor)}</span>
+                  </div>
+                ))}
+                <div className="flex justify-between py-1 text-[var(--accent)] font-medium">
+                  <span>{isAr ? 'صافي أرباح الفترة الحالية' : 'Current Period Net Profit'}</span>
+                  <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(netProfitMinor)}</span>
+                </div>
+                <div className="flex justify-between pt-2 border-t border-[var(--border-strong)] font-bold">
+                  <span>{isAr ? 'إجمالي الالتزامات + الملكية' : 'Total Liabilities & Equity'}</span>
+                  <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(totalLiabilitiesMinor + totalEquityWithProfitMinor)}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+      {activeTab === 'analytics' && (
+        <section className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div className="surface-panel rounded-lg p-5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">{isAr ? 'أداء المبيعات حسب الفروع' : 'Branch Sales Comparison'}</h2>
+                <button
+                  type="button"
+                  onClick={() =>
+                    generateCsvDownload(
+                      'branch_analytics.csv',
+                      ['Branch Code', 'Name', 'Invoices', 'Total Sales SDG'],
+                      branchSalesTotals.map((x) => [x.branch.code, x.branch.nameEn, x.count, (x.totalMinor / 100).toFixed(2)])
+                    )
+                  }
+                  className="h-7 px-2.5 rounded border border-[var(--border-hairline)] text-xs flex items-center gap-1 cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />CSV
+                </button>
+              </div>
+              <div className="space-y-3 text-xs">
+                {branchSalesTotals.map((row) => {
+                  const pct = Math.round((row.totalMinor / maxBranchSales) * 100);
+                  return (
+                    <div key={row.branch.id} className="space-y-1">
+                      <div className="flex justify-between">
+                        <span className="font-medium">{row.branch.code} · {isAr ? row.branch.nameAr : row.branch.nameEn} ({row.count})</span>
+                        <span className="font-mono tabular-nums font-semibold" dir="ltr">{formatMoneyMinor(row.totalMinor)}</span>
+                      </div>
+                      <div className="h-2 rounded-full bg-[var(--surface-subtle)] overflow-hidden">
+                        <div className="h-full bg-[var(--accent)] rounded-full transition-all" style={{ width: `${row.totalMinor > 0 ? Math.max(4, pct) : 0}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="surface-panel rounded-lg p-5 space-y-3">
+              <h2 className="text-sm font-semibold">{isAr ? 'توزيع طرق الدفع' : 'Payment Method Breakdown'}</h2>
+              <div className="space-y-3 text-xs">
+                {paymentBreakdown.map((pm) => {
+                  const share = totalSalesAllMinor > 0 ? Math.round((pm.totalMinor / totalSalesAllMinor) * 100) : 0;
+                  const label = pm.method === 'cash' ? (isAr ? 'نقدي (Cash)' : 'Cash') : pm.method === 'bank' ? (isAr ? 'تحويل بنكي (Bank)' : 'Bank') : (isAr ? 'آجل (Credit)' : 'Credit');
+                  return (
+                    <div key={pm.method} className="space-y-1">
+                      <div className="flex justify-between">
+                        <span className="font-medium">{label} · {pm.count} ({share}%)</span>
+                        <span className="font-mono tabular-nums font-semibold" dir="ltr">{formatMoneyMinor(pm.totalMinor)}</span>
+                      </div>
+                      <div className="h-2 rounded-full bg-[var(--surface-subtle)] overflow-hidden">
+                        <div className="h-full bg-[#0284C7] dark:bg-[#38BDF8] rounded-full transition-all" style={{ width: `${share}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="surface-panel rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-sm font-semibold">
+              {isAr ? 'الأصناف الأكثر مبيعاً' : 'Top-Selling Medicines'}
+            </div>
+            {topProducts.length === 0 ? (
+              <div className="p-6 text-xs text-center text-[var(--text-muted)]">
+                {isAr ? 'لا توجد مبيعات مسجلة بعد لعرض التحليل.' : 'No posted sales yet to analyze.'}
+              </div>
+            ) : (
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+                    <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الصنف' : 'Medicine'}</th>
+                    <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الكمية المباعة' : 'Units Sold'}</th>
+                    <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'إجمالي الإيراد (SDG)' : 'Revenue (SDG)'}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-hairline)]">
+                  {topProducts.map((tp, i) => (
+                    <tr key={i}>
+                      <td className="py-2.5 px-4 font-medium">{tp.name}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end" dir="ltr">{tp.qty}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">{formatMoneyMinor(tp.revenueMinor)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}
+
+export function AuditLogsView({ state, language, orgId }: ReportsProps) {
+  const isAr = language === 'ar';
+  const [actionFilter, setActionFilter] = useState('ALL');
+  const [verifyResult, setVerifyResult] = useState<{ valid: boolean; checked: number; reason?: string } | null>(null);
+  const allOrgLogs = state.auditLogs.filter((l) => l.orgId === orgId);
+  const actionTypes = Array.from(new Set(allOrgLogs.map((l) => l.action)));
+  const logs = actionFilter === 'ALL' ? allOrgLogs : allOrgLogs.filter((l) => l.action === actionFilter);
+
+  return (
+    <section className="surface-panel rounded-lg overflow-hidden">
+      <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-3 text-xs">
+        <span className="text-[var(--text-secondary)]">
+          {isAr
+            ? 'سجل تدقيق إلحاقي متسلسل بالتجزئة (Append-Only Hash Chain).'
+            : 'Immutable hash-chained audit trail (append-only; enforced by SQLite triggers in native build).'}
+        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={actionFilter}
+            onChange={(e) => setActionFilter(e.target.value)}
+            className="h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
+            dir="ltr"
+          >
+            <option value="ALL">{isAr ? 'جميع الإجراءات' : 'ALL ACTIONS'}</option>
+            {actionTypes.map((a) => (
+              <option key={a} value={a}>{a}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            onClick={async () => {
+              const res = await verifyAuditChain(state.auditLogs);
+              setVerifyResult(res);
+            }}
+            className="h-8 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            {isAr ? 'التحقق من سلامة السلسلة' : 'Verify Chain'}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              generateCsvDownload(
+                'audit_logs.csv',
+                ['Timestamp', 'Action', 'Actor', 'Resource', 'Summary', 'PrevHash', 'EntryHash'],
+                logs.map((l) => [l.createdAt, l.action, l.actor, `${l.resourceType}:${l.resourceId}`, l.summary, l.prevHash, l.entryHash])
+              )
+            }
+            className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium flex items-center gap-1.5 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            CSV
+          </button>
+        </div>
+      </div>
+      {verifyResult && (
+        <div className={`px-4 py-2 border-b border-[var(--border-hairline)] text-xs font-medium ${verifyResult.valid ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
+          {verifyResult.valid
+            ? isAr
+              ? `السلسلة سليمة 100% — تم التحقق من ${verifyResult.checked} سجل دون أي تلاعب.`
+              : `Integrity verified — all ${verifyResult.checked} hash-chain links are intact.`
+            : isAr
+              ? `تحذير سلامة: ${verifyResult.reason}`
+              : `Integrity failure: ${verifyResult.reason}`}
+        </div>
+      )}
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs border-collapse">
+          <thead>
+            <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
+              <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الوقت' : 'Timestamp'}</th>
+              <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الإجراء' : 'Action'}</th>
+              <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'المنفذ' : 'Actor'}</th>
+              <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'التفاصيل' : 'Summary'}</th>
+              <th className="py-2.5 px-4 text-start font-medium">Hash Chain</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--border-hairline)]">
+            {logs.map((l) => (
+              <tr key={l.id}>
+                <td className="py-2.5 px-4 font-mono text-[var(--text-muted)] whitespace-nowrap" dir="ltr">{l.createdAt.slice(0, 19).replace('T', ' ')}</td>
+                <td className="py-2.5 px-4 font-mono font-semibold whitespace-nowrap" dir="ltr">{l.action}</td>
+                <td className="py-2.5 px-4 font-mono">{l.actor}</td>
+                <td className="py-2.5 px-4 text-[var(--text-secondary)]">{l.summary}</td>
+                <td className="py-2.5 px-4 font-mono text-[11px] text-[var(--text-muted)] whitespace-nowrap" dir="ltr">
+                  {l.entryHash.slice(0, 10)} ← {l.prevHash.slice(0, 7)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+interface SettingsProps {
+  state: ErpState;
+  language: Language;
+  theme: Theme;
+  isOnline: boolean;
+  orgId: string;
+  branding?: PharmacyBranding;
+  onOpenBranding?: () => void;
+  onToggleLanguage: () => void;
+  onToggleTheme: () => void;
+  onToggleOnline: () => void;
+  onUpdateState: (next: ErpState) => void;
+  onOpenDocs: () => void;
+}
+
+export function SettingsView({
+  state,
+  language,
+  theme,
+  isOnline,
+  orgId,
+  branding,
+  onOpenBranding,
+  onToggleLanguage,
+  onToggleTheme,
+  onToggleOnline,
+  onUpdateState,
+  onOpenDocs,
+}: SettingsProps) {
+  const isAr = language === 'ar';
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [restoreFeedback, setRestoreFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [diagReport, setDiagReport] = useState<SystemIntegrityReport | null>(null);
+  const [nativeMsg, setNativeMsg] = useState<string | null>(null);
+  const [printers, setPrinters] = useState<string[] | null>(null);
+  const outbox = state.outbox.filter((e) => e.orgId === orgId);
+  const pendingCount = outbox.filter((e) => e.status === 'pending' || e.status === 'retry_wait').length;
+
+  const handleBackup = () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pharmacy_erp_backup_v0.4.1_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const result = restoreErpStateFromJson(text);
+      if (!result.ok) {
+        setRestoreFeedback({
+          ok: false,
+          text: isAr ? `فشلت الاستعادة: ${result.error}` : `Restore failed: ${result.error}`,
+        });
+        return;
+      }
+      onUpdateState(result.state);
+      setRestoreFeedback({
+        ok: true,
+        text: isAr
+          ? `تمت استعادة النسخة الاحتياطية بنجاح (${file.name}).`
+          : `Backup restored successfully (${file.name}).`,
+      });
+    } catch {
+      setRestoreFeedback({
+        ok: false,
+        text: isAr ? 'تعذرت قراءة ملف النسخة الاحتياطية.' : 'Unable to read backup file.',
+      });
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Sync Center */}
+      <section className="surface-panel rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold">{isAr ? 'مركز المزامنة (Outbox)' : 'Synchronization Center (Outbox)'}</h2>
+            <p className="text-xs text-[var(--text-secondary)]">
+              {isAr
+                ? 'تُحفظ كل عملية محلياً أولاً بمفتاح منع تكرار فريد حتى عند انقطاع الإنترنت.'
+                : 'Every transaction commits locally with a unique idempotency key regardless of connectivity.'}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={onToggleOnline} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer">
+              {isOnline ? (isAr ? 'محاكاة انقطاع الإنترنت' : 'Simulate Offline') : isAr ? 'استعادة الاتصال' : 'Reconnect'}
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdateState(runOutboxSync(state, isOnline))}
+              className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {isAr ? `مزامنة الآن (${pendingCount})` : `Sync Now (${pendingCount})`}
+            </button>
+          </div>
+        </div>
+
+        <div className="border border-[var(--border-hairline)] rounded overflow-x-auto max-h-60 overflow-y-auto">
+          {outbox.length === 0 ? (
+            <div className="p-5 text-xs text-[var(--text-muted)] text-center">
+              {isAr ? 'لا توجد أحداث معلقة في الطابور.' : 'No outbox events queued yet.'}
+            </div>
+          ) : (
+            <table className="w-full text-xs border-collapse">
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {outbox.map((evt) => (
+                  <tr key={evt.eventId}>
+                    <td className="py-2 px-3 font-mono" dir="ltr">{evt.eventType}</td>
+                    <td className="py-2 px-3 text-[var(--text-secondary)]">{evt.summary}</td>
+                    <td className={`py-2 px-3 font-mono text-end ${evt.status === 'synced' ? 'text-[#16A34A]' : 'text-[#D97706]'}`}>
+                      {evt.status}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </section>
+
+      {/* Preferences & Data */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <section className="surface-panel rounded-lg p-5 space-y-3">
+          <h3 className="text-sm font-semibold">{isAr ? 'المظهر واللغة وهوية الصيدلية' : 'Appearance, Language & Branding'}</h3>
+          {branding && onOpenBranding && (
+            <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+              <div className="flex items-center gap-3 min-w-0">
+                <BrandLogo
+                  branding={branding}
+                  size="md"
+                  alt={resolveBrandName(branding, state.organizations.find((o) => o.id === orgId), language)}
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                    {resolveBrandName(branding, state.organizations.find((o) => o.id === orgId), language)}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] truncate">
+                    {isAr ? branding.welcomeTitleAr : branding.welcomeTitleEn}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenBranding}
+                className="h-8 px-3 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[#0B1117] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Palette className="w-3.5 h-3.5" />
+                <span>{isAr ? 'تخصيص' : 'Customize'}</span>
+              </button>
+            </div>
+          )}
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={onToggleLanguage} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer">
+              {language === 'ar' ? 'Switch to English (LTR)' : 'التبديل إلى العربية (RTL)'}
+            </button>
+            <button type="button" onClick={onToggleTheme} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer">
+              {theme === 'dark' ? (isAr ? 'الوضع الفاتح' : 'Light Mode') : isAr ? 'الوضع الداكن' : 'Dark Mode'}
+            </button>
+          </div>
+          <div className="pt-2 text-xs text-[var(--text-muted)] leading-relaxed">
+            {isNativeTauriRuntime()
+              ? isAr
+                ? 'الإصدار v0.4.1 · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0002).'
+                : 'v0.4.1 · Runtime: Native Tauri v2 + SQLite WAL (Migration 0002).'
+              : isAr
+                ? 'الإصدار v0.4.1 · معاينة ويب على مخزن محلي تجريبي. ملفات Windows (src-tauri/ مع الترحيل 0002) وهيكلة الخادم السحابي (services/cloud-api/ مع Dockerfile وdocker-compose.yml) جاهزة للبناء والنشر خارج بيئة المعاينة.'
+                : 'v0.4.1 · Web Preview on local sandbox store. Native Windows files (src-tauri/ w/ migration 0002) and Cloud API scaffold (services/cloud-api/ w/ Dockerfile & docker-compose.yml) are packaged for external build/deployment.'}
+          </div>
+        </section>
+
+        <section className="surface-panel rounded-lg p-5 space-y-3">
+          <h3 className="text-sm font-semibold">{isAr ? 'النسخ الاحتياطي والاستعادة والوثائق' : 'Backup, Restore & Architecture Docs'}</h3>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={handleBackup} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium flex items-center gap-1.5 cursor-pointer">
+              <Download className="w-3.5 h-3.5" />
+              {isAr ? 'تصدير نسخة JSON' : 'Export JSON Backup'}
+            </button>
+            <label className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium flex items-center gap-1.5 cursor-pointer">
+              <Upload className="w-3.5 h-3.5" />
+              {isAr ? 'استعادة نسخة JSON' : 'Restore JSON Backup'}
+              <input
+                type="file"
+                accept=".json,application/json"
+                onChange={handleRestoreFile}
+                className="sr-only"
+              />
+            </label>
+            <button type="button" onClick={onOpenDocs} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer">
+              {isAr ? 'عرض وثائق المعمارية' : 'View Architecture Specs'}
+            </button>
+            <button type="button" onClick={() => setConfirmReset(true)} className="h-9 px-3 rounded border border-[#DC2626]/40 text-[#DC2626] text-xs font-medium flex items-center gap-1.5 cursor-pointer">
+              <RotateCcw className="w-3.5 h-3.5" />
+              {isAr ? 'إعادة ضبط البيانات التجريبية' : 'Reset Demo Data'}
+            </button>
+          </div>
+          {restoreFeedback && (
+            <div className={`text-xs font-medium ${restoreFeedback.ok ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
+              {restoreFeedback.text}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* System Diagnostics, Native SQLite & Printer Tools */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <section className="surface-panel rounded-lg p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold flex items-center gap-2">
+              <Activity className="w-4 h-4 text-[var(--accent)]" />
+              {isAr ? 'تشخيص سلامة النظام وقاعدة البيانات' : 'System Integrity & DB Diagnostics'}
+            </h3>
+            <button
+              type="button"
+              onClick={async () => {
+                const report = await runSystemIntegrityAudit(state, orgId);
+                setDiagReport(report);
+              }}
+              className="h-8 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer"
+            >
+              {isAr ? 'تشغيل الفحص الشامل' : 'Run Full Audit'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-2 text-xs">
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await nativeDbHealthCheck();
+                if (!res.ok) {
+                  setNativeMsg(isAr ? 'وضع معاينة الويب: فحص SQLite الأصلي متاح داخل تطبيق Windows Tauri.' : 'Web Preview: Native SQLite health check runs inside Windows Tauri shell.');
+                } else {
+                  setNativeMsg(`SQLite: ${res.data.status} · WAL: ${res.data.wal_mode} · Migrations: ${res.data.applied_migrations}`);
+                }
+              }}
+              className="h-8 px-3 rounded border border-[var(--border-hairline)] flex items-center gap-1.5 cursor-pointer"
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              {isAr ? 'فحص SQLite الأصلي' : 'Native SQLite Check'}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await nativeDbBackupSnapshot();
+                if (!res.ok) {
+                  setNativeMsg(isAr ? 'وضع معاينة الويب: النسخ الاحتياطي VACUUM INTO متاح داخل تطبيق Windows Tauri.' : 'Web Preview: VACUUM INTO snapshot backup runs inside Windows Tauri shell.');
+                } else {
+                  setNativeMsg(`Snapshot: ${res.data.file_name} (${(res.data.size_bytes / 1024).toFixed(1)} KB) · SHA-256: ${res.data.sha256.slice(0, 12)}…`);
+                }
+              }}
+              className="h-8 px-3 rounded border border-[var(--border-hairline)] flex items-center gap-1.5 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {isAr ? 'لقطة SQLite الاحتياطية' : 'SQLite Snapshot'}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                const res = await nativeListPrinters();
+                if (!res.ok) {
+                  setPrinters([]);
+                  setNativeMsg(isAr ? 'وضع معاينة الويب: اكتشاف طابعات Windows يتم عبر PowerShell داخل تطبيق Tauri.' : 'Web Preview: Windows printer discovery runs inside the native Tauri shell.');
+                } else {
+                  setPrinters(res.data);
+                  setNativeMsg(isAr ? `تم اكتشاف ${res.data.length} طابعة Windows.` : `Discovered ${res.data.length} Windows printer(s).`);
+                }
+              }}
+              className="h-8 px-3 rounded border border-[var(--border-hairline)] flex items-center gap-1.5 cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              {isAr ? 'اكتشاف الطابعات' : 'Discover Printers'}
+            </button>
+          </div>
+
+          {nativeMsg && <div className="text-xs text-[var(--text-secondary)] font-mono">{nativeMsg}</div>}
+          {printers && printers.length > 0 && (
+            <ul className="text-xs font-mono text-[var(--text-primary)] list-disc ps-5 space-y-0.5" dir="ltr">
+              {printers.map((pr) => <li key={pr}>{pr}</li>)}
+            </ul>
+          )}
+
+          {diagReport && (
+            <div className="border border-[var(--border-hairline)] rounded-md p-3 bg-[var(--surface-subtle)] text-xs space-y-1.5">
+              <div className={`font-semibold ${diagReport.overallOk ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
+                {diagReport.overallOk
+                  ? isAr ? 'النظام سليم ومتوازن 100%' : 'All Integrity Checks Passed'
+                  : isAr ? 'تم اكتشاف ملاحظات تتطلب المراجعة' : 'Integrity Issues Detected'}
+              </div>
+              <div className="grid grid-cols-2 gap-x-4 gap-y-1 font-mono tabular-nums" dir="ltr">
+                <span>Journals Balanced:</span>
+                <span className={diagReport.unbalancedJournals.length === 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}>
+                  {diagReport.orgJournalsCount - diagReport.unbalancedJournals.length}/{diagReport.orgJournalsCount}
+                </span>
+                <span>Trial Balance Diff:</span>
+                <span className={diagReport.trialBalanceDiffMinor === 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}>
+                  {formatMoneyMinor(diagReport.trialBalanceDiffMinor)}
+                </span>
+                <span>Audit Hash Chain:</span>
+                <span className={diagReport.auditValid ? 'text-[#16A34A]' : 'text-[#DC2626]'}>
+                  {diagReport.auditValid ? `OK (${diagReport.auditChecked})` : diagReport.auditReason}
+                </span>
+                <span>Negative Batches:</span>
+                <span className={diagReport.negativeStockBatches.length === 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}>
+                  {diagReport.negativeStockBatches.length}
+                </span>
+                <span>Duplicate Barcodes:</span>
+                <span className={diagReport.duplicateBarcodes.length === 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}>
+                  {diagReport.duplicateBarcodes.length}
+                </span>
+                <span>Storage Payload:</span>
+                <span>{(diagReport.storageBytes / 1024).toFixed(1)} KB</span>
+              </div>
+            </div>
+          )}
+        </section>
+
+        <section className="surface-panel rounded-lg p-5 space-y-3">
+          <h3 className="text-sm font-semibold flex items-center gap-2">
+            <Keyboard className="w-4 h-4 text-[var(--accent)]" />
+            {isAr ? 'اختصارات لوحة المفاتيح' : 'Keyboard Shortcuts'}
+          </h3>
+          <div className="divide-y divide-[var(--border-hairline)] text-xs">
+            {[
+              { k: 'Ctrl + K', ar: 'لوحة الأوامر والبحث الشامل', en: 'Global Command Palette' },
+              { k: 'Ctrl + B', ar: 'طي / توسيع القائمة الجانبية', en: 'Collapse / Expand Sidebar' },
+              { k: 'Ctrl + Shift + L', ar: 'تبديل اللغة (عربي / English)', en: 'Toggle Language (AR/EN)' },
+              { k: 'Ctrl + Shift + D', ar: 'تبديل المظهر (فاتح / داكن)', en: 'Toggle Theme (Light/Dark)' },
+              { k: 'Enter (POS)', ar: 'إضافة سريعة عبر ماسح الباركود', en: 'Quick-add via barcode scanner' },
+              { k: 'F9 (POS)', ar: 'ترحيل الفاتورة وإصدار الإيصال', en: 'Checkout & Issue Receipt' },
+              { k: 'Esc', ar: 'إغلاق النوافذ المنبثقة', en: 'Close Active Dialog' },
+            ].map((sc) => (
+              <div key={sc.k} className="py-2 flex items-center justify-between gap-2">
+                <span className="text-[var(--text-secondary)]">{isAr ? sc.ar : sc.en}</span>
+                <kbd className="font-mono text-[11px] px-2 py-0.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" dir="ltr">
+                  {sc.k}
+                </kbd>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+
+      {confirmReset && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="surface-panel rounded-lg max-w-sm w-full p-5 space-y-4">
+            <h3 className="text-sm font-semibold">{isAr ? 'تأكيد إعادة ضبط البيانات التجريبية' : 'Confirm Reset'}</h3>
+            <p className="text-xs text-[var(--text-secondary)]">
+              {isAr ? 'سيتم استرجاع البيانات الأولية التجريبية ومسح الفواتير المضافة في هذا المتصفح.' : 'This restores initial sandbox seed data in your browser.'}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setConfirmReset(false)} className="h-8 px-3 rounded border border-[var(--border-hairline)] text-xs cursor-pointer">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateState(resetErpState());
+                  setConfirmReset(false);
+                }}
+                className="h-8 px-4 rounded bg-[#DC2626] text-white text-xs font-semibold cursor-pointer"
+              >
+                {isAr ? 'تأكيد الإعادة' : 'Reset'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
