@@ -18,28 +18,49 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
-      - run: npm ci
+      - name: Install dependencies
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
       - run: npm run lint
       - run: npm run build
       - name: Security dependency audit (high/critical)
-        run: npm audit --audit-level=high
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm audit --audit-level=high
+          else
+            echo "Skipping npm audit: no package-lock.json found (repo uses bun.lock)."
+          fi
 
   desktop-rust-checks:
     name: Tauri & Rust Validation (Windows)
     runs-on: windows-latest
-    if: hashFiles('src-tauri/Cargo.toml') != ''
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-      - run: npm ci
+      - name: Install dependencies
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
       - run: npm run build
-      - run: cargo check --manifest-path src-tauri/Cargo.toml
-      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - name: Check Rust crate
+        if: hashFiles('src-tauri/Cargo.toml') != ''
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+      - name: Run Rust tests
+        if: hashFiles('src-tauri/Cargo.toml') != ''
+        run: cargo test --manifest-path src-tauri/Cargo.toml
