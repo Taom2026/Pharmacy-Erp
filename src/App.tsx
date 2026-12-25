@@ -102,7 +102,15 @@ export default function App() {
   const [isOnline, setIsOnline] = useState(true);
   const [showDownloadPortal, setShowDownloadPortal] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
-    return window.location.hash === '#download' || window.location.pathname === '/download';
+    const h = window.location.hash;
+    const normalizedPath = window.location.pathname.replace(/\/+$/, '');
+    return (
+      h === '#download' ||
+      h === '#capabilities' ||
+      h === '#requirements' ||
+      h === '#install' ||
+      normalizedPath.endsWith('/download')
+    );
   });
   const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(() => {
     const saved = loadUpdaterConfig().lastAvailableVersion;

@@ -48,8 +48,7 @@ export const ALLOWED_LOGO_MIMES = new Set([
   'image/gif',
 ]);
 
-export const LOGIN_BACKDROP_URL =
-  '/src/assets/images/pharmacy_login_backdrop_1798139557391.jpg';
+export const LOGIN_BACKDROP_URL = `${import.meta.env.BASE_URL}src/assets/images/pharmacy_login_backdrop_1798139557391.jpg`;
 
 export const ACCENT_PRESETS: AccentPalette[] = [
   {

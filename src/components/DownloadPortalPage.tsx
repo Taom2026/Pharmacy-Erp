@@ -20,8 +20,7 @@ import {
 import { Language, Organization, Theme } from '../types/erp';
 import { BrandLogo } from './BrandLogo';
 
-const DESKTOP_SHOWCASE_URL =
-  '/src/assets/images/pharmacy_desktop_showcase_1798156814091.jpg';
+const DESKTOP_SHOWCASE_URL = `${import.meta.env.BASE_URL}src/assets/images/pharmacy_desktop_showcase_1798156814091.jpg`;
 
 interface DownloadPortalPageProps {
   language: Language;
