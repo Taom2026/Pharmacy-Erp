@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Activity, Download, HardDrive, Keyboard, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
+import { CloudUpdatesCard } from './CloudUpdatesCard';
 import { PharmacyBranding, resolveBrandName } from '../../store/brandingStore';
 import {
   formatMoneyMinor,
@@ -742,6 +743,7 @@ interface SettingsProps {
   orgId: string;
   branding?: PharmacyBranding;
   onOpenBranding?: () => void;
+  onUpdateFound?: (version: string | null) => void;
   onToggleLanguage: () => void;
   onToggleTheme: () => void;
   onToggleOnline: () => void;
@@ -757,6 +759,7 @@ export function SettingsView({
   orgId,
   branding,
   onOpenBranding,
+  onUpdateFound,
   onToggleLanguage,
   onToggleTheme,
   onToggleOnline,
@@ -944,6 +947,13 @@ export function SettingsView({
           )}
         </section>
       </div>
+
+      {/* Cloud Desktop Auto-Update Manager */}
+      <CloudUpdatesCard
+        language={language}
+        isOnline={isOnline}
+        onUpdateFound={onUpdateFound}
+      />
 
       {/* System Diagnostics, Native SQLite & Printer Tools */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

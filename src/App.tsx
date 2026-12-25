@@ -9,6 +9,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { DesktopHeader, HeaderAlertItem } from './components/DesktopHeader';
 import { DesktopSidebar } from './components/DesktopSidebar';
 import { DesktopStatusBar } from './components/DesktopStatusBar';
+import { DownloadPortalPage } from './components/DownloadPortalPage';
 import { LoginScreen } from './components/LoginScreen';
 import { PharmacyEmblem, TitleBar } from './components/TitleBar';
 import {
@@ -45,6 +46,13 @@ import {
   saveBranding,
 } from './store/brandingStore';
 import { loadErpState, saveErpState } from './store/erpStore';
+import {
+  APP_VERSION,
+  checkForCloudUpdate,
+  compareSemver,
+  loadUpdaterConfig,
+  saveUpdaterConfig,
+} from './store/updaterStore';
 import { ErpModuleId, ErpState, Language, RoleId, Theme } from './types/erp';
 
 const PREFS_KEY = 'pharmacy_erp_prefs_v1';
@@ -92,6 +100,14 @@ export default function App() {
   });
 
   const [isOnline, setIsOnline] = useState(true);
+  const [showDownloadPortal, setShowDownloadPortal] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.location.hash === '#download' || window.location.pathname === '/download';
+  });
+  const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(() => {
+    const saved = loadUpdaterConfig().lastAvailableVersion;
+    return saved && compareSemver(saved, APP_VERSION) > 0 ? saved : null;
+  });
   const [branding, setBranding] = useState<PharmacyBranding>(() => loadBranding());
   const [showBrandingModal, setShowBrandingModal] = useState(false);
   const [activeModule, setActiveModule] = useState<ErpModuleId>('dashboard');
@@ -124,6 +140,35 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!session || !isOnline) return;
+    const cfg = loadUpdaterConfig();
+    if (!cfg.autoCheckOnStart) return;
+    let cancelled = false;
+    void (async () => {
+      const res = await checkForCloudUpdate(cfg, APP_VERSION);
+      if (cancelled) return;
+      if (res.status === 'update_available') {
+        setAvailableUpdateVersion(res.update.version);
+        saveUpdaterConfig({
+          ...cfg,
+          lastCheckedAt: res.checkedAt,
+          lastAvailableVersion: res.update.version,
+        });
+      } else if (res.status === 'up_to_date' || res.status === 'no_release') {
+        setAvailableUpdateVersion(null);
+        saveUpdaterConfig({
+          ...cfg,
+          lastCheckedAt: res.checkedAt,
+          lastAvailableVersion: null,
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [session?.userId, isOnline]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setShowCloseNotice(false);
@@ -151,6 +196,37 @@ export default function App() {
   const handleUpdateState = (next: ErpState) => {
     setErpState(next);
     saveErpState(next);
+  };
+
+  useEffect(() => {
+    const onHash = () => {
+      const h = window.location.hash;
+      if (h === '#download' || h === '#capabilities' || h === '#requirements' || h === '#install') {
+        setShowDownloadPortal(true);
+      }
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  const handleOpenDownloadPortal = () => {
+    setShowDownloadPortal(true);
+    try {
+      window.history.replaceState(null, '', '#download');
+    } catch {
+      // Ignore history restrictions
+    }
+  };
+
+  const handleCloseDownloadPortal = () => {
+    setShowDownloadPortal(false);
+    try {
+      if (window.location.hash) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    } catch {
+      // Ignore history restrictions
+    }
   };
 
   const handleLogin = (newSession: Session) => {
@@ -202,6 +278,20 @@ export default function App() {
     if (!handled) setShowCloseNotice(true);
   };
 
+  if (showDownloadPortal) {
+    return (
+      <DownloadPortalPage
+        language={language}
+        theme={theme}
+        branding={branding}
+        primaryOrg={erpState.organizations[0]}
+        onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
+        onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
+        onOpenTerminal={handleCloseDownloadPortal}
+      />
+    );
+  }
+
   if (!session) {
     return (
       <LoginScreen
@@ -211,6 +301,7 @@ export default function App() {
         isOnline={isOnline}
         branding={branding}
         onUpdateBranding={handleUpdateBranding}
+        onOpenDownloadPortal={handleOpenDownloadPortal}
         onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
         onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
         onToggleOnline={() => setIsOnline((p) => !p)}
@@ -287,6 +378,17 @@ export default function App() {
       severity: 'info',
       title: isAr ? `${pendingSyncCount} حدث مزامنة معلق في الطابور` : `${pendingSyncCount} queued sync outbox event(s)`,
       meta: isOnline ? 'ready to sync' : 'offline mode',
+      targetModule: 'settings',
+    });
+  }
+  if (canGo('settings') && availableUpdateVersion) {
+    headerAlerts.push({
+      id: 'desktop-update',
+      severity: 'info',
+      title: isAr
+        ? `يتوفر تحديث جديد لنسخة سطح المكتب (v${availableUpdateVersion})`
+        : `Desktop update available (v${availableUpdateVersion})`,
+      meta: isAr ? 'افتح الإعدادات للتنزيل الآمن' : 'Open Settings to update',
       targetModule: 'settings',
     });
   }
@@ -413,6 +515,7 @@ export default function App() {
                     orgId={org.id}
                     branding={branding}
                     onOpenBranding={() => setShowBrandingModal(true)}
+                    onUpdateFound={setAvailableUpdateVersion}
                     onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
                     onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
                     onToggleOnline={() => setIsOnline((p) => !p)}

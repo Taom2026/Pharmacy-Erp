@@ -82,6 +82,31 @@ export async function nativeListPrinters() {
   return invokeDesktop<string[]>('list_windows_printers');
 }
 
+export interface NativeAppInfo {
+  version: string;
+  os: string;
+  arch: string;
+}
+
+export interface NativeUpdateCheckResult {
+  available: boolean;
+  version?: string;
+  notes?: string;
+  pub_date?: string;
+}
+
+export async function nativeGetAppInfo() {
+  return invokeDesktop<NativeAppInfo>('get_app_info');
+}
+
+export async function nativeCheckAppUpdate() {
+  return invokeDesktop<NativeUpdateCheckResult>('update_check');
+}
+
+export async function nativeInstallAppUpdate() {
+  return invokeDesktop<boolean>('update_install_verified');
+}
+
 // Fast deterministic SHA-256-like fallback digest when crypto.subtle is unavailable;
 // uses real Web Crypto SHA-256 whenever running in a secure context.
 export async function computeAuditHash(input: string): Promise<string> {

@@ -36,6 +36,7 @@ pub fn run() {
             commands::audit_append,
             commands::db_backup_snapshot,
             commands::list_windows_printers,
+            commands::get_app_info,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running Pharmacy Chain ERP desktop shell");

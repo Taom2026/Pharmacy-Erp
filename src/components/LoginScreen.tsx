@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  Download,
   Eye,
   EyeOff,
   Languages,
@@ -29,6 +30,7 @@ interface LoginScreenProps {
   isOnline: boolean;
   branding: PharmacyBranding;
   onUpdateBranding: (next: PharmacyBranding) => void;
+  onOpenDownloadPortal?: () => void;
   onToggleLanguage: () => void;
   onToggleTheme: () => void;
   onToggleOnline: () => void;
@@ -49,6 +51,7 @@ export function LoginScreen({
   isOnline,
   branding,
   onUpdateBranding,
+  onOpenDownloadPortal,
   onToggleLanguage,
   onToggleTheme,
   onToggleOnline,
@@ -171,6 +174,16 @@ export function LoginScreen({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {onOpenDownloadPortal && (
+            <button
+              type="button"
+              onClick={onOpenDownloadPortal}
+              className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface)] hover:bg-[var(--surface-subtle)] text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+            >
+              <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
+              <span className="hidden sm:inline">{isAr ? 'تحميل البرنامج' : 'Download App'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setCustomizerOpen(true)}
