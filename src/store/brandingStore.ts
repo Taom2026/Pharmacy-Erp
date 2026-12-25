@@ -6,7 +6,7 @@ import { Language, Organization, RoleId, Theme } from '../types/erp';
  */
 export const SYSTEM_BRAND = Object.freeze({
   name: 'TOM Pharmacy ERP',
-  version: '0.4.1',
+  version: '0.4.2',
 } as const);
 
 export function canManageOrgBranding(roleId: RoleId | undefined | null): boolean {

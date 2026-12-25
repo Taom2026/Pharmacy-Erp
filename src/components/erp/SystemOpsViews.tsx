@@ -826,7 +826,7 @@ export function SettingsView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `pharmacy_erp_backup_v0.4.1_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `pharmacy_erp_backup_v0.4.2_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -1133,11 +1133,11 @@ export function SettingsView({
           <div className="pt-2 text-xs text-[var(--text-muted)] leading-relaxed">
             {isNativeTauriRuntime()
               ? isAr
-                ? 'الإصدار v0.4.1 · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0002).'
-                : 'v0.4.1 · Runtime: Native Tauri v2 + SQLite WAL (Migration 0002).'
+                ? 'الإصدار v0.4.2 · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0003).'
+                : 'v0.4.2 · Runtime: Native Tauri v2 + SQLite WAL (Migration 0003).'
               : isAr
-                ? 'الإصدار v0.4.1 · معاينة ويب على مخزن محلي تجريبي. ملفات Windows (src-tauri/ مع الترحيل 0002) وهيكلة الخادم السحابي (services/cloud-api/ مع Dockerfile وdocker-compose.yml) جاهزة للبناء والنشر خارج بيئة المعاينة.'
-                : 'v0.4.1 · Web Preview on local sandbox store. Native Windows files (src-tauri/ w/ migration 0002) and Cloud API scaffold (services/cloud-api/ w/ Dockerfile & docker-compose.yml) are packaged for external build/deployment.'}
+                ? 'الإصدار v0.4.2 · معاينة ويب على مخزن محلي تجريبي. ملفات Windows (src-tauri/ مع الترحيل 0003) وهيكلة الخادم السحابي (services/cloud-api/ مع Dockerfile وdocker-compose.yml) جاهزة للبناء والنشر خارج بيئة المعاينة.'
+                : 'v0.4.2 · Web Preview on local sandbox store. Native Windows files (src-tauri/ w/ migration 0003) and Cloud API scaffold (services/cloud-api/ w/ Dockerfile & docker-compose.yml) are packaged for external build/deployment.'}
           </div>
         </section>
 

@@ -1,6 +1,6 @@
 {
   "name": "pharmacy-chain-erp-cloud-api",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "description": "NestJS + PostgreSQL + Redis Cloud Sync & Licensing API for Pharmacy Chain ERP",
   "scripts": {

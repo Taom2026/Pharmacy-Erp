@@ -469,7 +469,7 @@ export function BrandingCustomizerModal({
                       {isAr ? 'إظهار رقم الإصدار في شاشة الدخول' : 'Show Version Label on Login'}
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      {isAr ? 'يعرض v0.4.1 بهدوء أسفل اللوحة التعريفية.' : 'Quietly displays v0.4.1 in the panel footer.'}
+                      {isAr ? 'يعرض v0.4.2 بهدوء أسفل اللوحة التعريفية.' : 'Quietly displays v0.4.2 in the panel footer.'}
                     </div>
                   </div>
                   <input
