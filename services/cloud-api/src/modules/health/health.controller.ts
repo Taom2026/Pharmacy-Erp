@@ -7,7 +7,7 @@ export class HealthController {
     return {
       status: 'ok',
       service: 'pharmacy-chain-erp-cloud-api',
-      version: '0.4.2',
+      version: '0.4.3',
       timestamp: new Date().toISOString(),
     };
   }
