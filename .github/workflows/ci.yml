@@ -1,4 +1,4 @@
-name: Pharmacy Chain ERP CI
+name: TOM Pharmacy ERP CI
 
 on:
   push:

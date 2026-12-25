@@ -1034,7 +1034,7 @@ export function ProductsView({ state, language, orgId, branchId, actor, onUpdate
         language={language}
         orgName={(() => {
           const o = state.organizations.find((x) => x.id === orgId);
-          return o ? (isAr ? o.nameAr : o.nameEn) : 'Pharmacy Chain ERP';
+          return o ? (isAr ? o.nameAr : o.nameEn) : 'TOM Pharmacy ERP';
         })()}
         onClose={() => setLabelProduct(null)}
       />

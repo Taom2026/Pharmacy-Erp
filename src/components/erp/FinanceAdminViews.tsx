@@ -27,7 +27,7 @@ import {
   updateEmployeeSecurity,
   updateExchangeRate,
 } from '../../store/erpStore';
-import { ErpState, Language, RoleId } from '../../types/erp';
+import { ErpModuleId, ErpState, Language, RoleId } from '../../types/erp';
 
 interface SharedProps {
   state: ErpState;
@@ -36,6 +36,7 @@ interface SharedProps {
   branchId: string;
   actor: string;
   onUpdateState: (next: ErpState) => void;
+  onNavigate?: (mod: ErpModuleId) => void;
 }
 
 export function PurchasingView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
@@ -1416,34 +1417,67 @@ export function BranchesView({ state, language, orgId, actor, onUpdateState }: S
   );
 }
 
-export function EmployeesView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+export function EmployeesView({ state, language, orgId, branchId, actor, onUpdateState, onNavigate }: SharedProps) {
   const isAr = language === 'ar';
   const emps = state.employees.filter((e) => e.orgId === orgId);
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
+  const [jobTitle, setJobTitle] = useState('');
   const [roleId, setRoleId] = useState<RoleId>('pharmacist');
-  const [pin, setPin] = useState('1234');
-  const [pinDraft, setPinDraft] = useState<Record<string, string>>({});
+  const [tempPassword, setTempPassword] = useState('');
+  const [pwDraft, setPwDraft] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fullName.trim() || !username.trim()) return;
-    const res = await addEmployeeLicensed(state, { orgId, branchId, username, fullName, roleId, phone: '-', pin, actor });
+    const res = await addEmployeeLicensed(state, {
+      orgId,
+      branchId,
+      username,
+      fullName,
+      jobTitle,
+      roleId,
+      phone: '-',
+      pin: tempPassword,
+      mustChangePassword: true,
+      actor,
+    });
     if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
     onUpdateState(res.state);
-    setFullName(''); setUsername(''); setPin('1234');
-    setFeedback({ ok: true, text: isAr ? 'تمت إضافة الموظف وتشفير رمز الدخول (SHA-256).' : 'Employee added with salted SHA-256 PIN hash.' });
+    setFullName(''); setUsername(''); setJobTitle(''); setTempPassword('');
+    setFeedback({
+      ok: true,
+      text: isAr
+        ? 'تمت إضافة الموظف وتشفير كلمة المرور (PBKDF2-SHA256). سيُطلب منه تغييرها عند أول دخول.'
+        : 'Employee added with salted PBKDF2-SHA256 password hash. Password change required on first login.',
+    });
   };
 
   return (
     <div className="space-y-4">
+      <div className="surface-panel rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="text-[var(--text-secondary)]">
+          {isAr
+            ? 'لإدارة الصلاحيات التفصيلية والأدوار وسجل نشاط المستخدمين، افتح قسم إدارة المستخدمين في الإعدادات.'
+            : 'For granular module permissions, custom roles, and user activity history, open Settings → Users & Permissions.'}
+        </span>
+        <button
+          type="button"
+          onClick={() => onNavigate?.('settings')}
+          className="text-[var(--accent)] font-semibold hover:underline cursor-pointer whitespace-nowrap"
+        >
+          {isAr ? 'الانتقال إلى الإعدادات ←' : 'Open Settings →'}
+        </button>
+      </div>
+
       <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
         <input required value={fullName} onChange={(e) => setFullName(e.target.value)} placeholder={isAr ? 'الاسم الكامل *' : 'Full Name *'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
         <input required value={username} onChange={(e) => setUsername(e.target.value)} placeholder="Username *" className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-        <input required type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="PIN (4+)" className="h-9 w-24 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        <input value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} placeholder={isAr ? 'المسمى الوظيفي' : 'Job Title'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <input required type="password" value={tempPassword} onChange={(e) => setTempPassword(e.target.value)} placeholder={isAr ? 'كلمة مرور مؤقتة (8+)' : 'Temp Password (8+)'} className="h-9 w-40 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
         <select value={roleId} onChange={(e) => setRoleId(e.target.value as RoleId)} className="h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
-          {ROLES.map((r) => <option key={r.id} value={r.id}>{r.label[language]}</option>)}
+          {ROLES.filter((r) => r.id !== 'owner').map((r) => <option key={r.id} value={r.id}>{r.label[language]}</option>)}
         </select>
         <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة موظف' : 'Add Staff'}</button>
         {feedback && <div className={`w-full font-medium ${feedback.ok ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>{feedback.text}</div>}
@@ -1454,7 +1488,10 @@ export function EmployeesView({ state, language, orgId, branchId, actor, onUpdat
             <tbody className="divide-y divide-[var(--border-hairline)]">
               {emps.map((emp) => (
                 <tr key={emp.id}>
-                  <td className="py-3 px-4 font-semibold">{emp.fullName}</td>
+                  <td className="py-3 px-4">
+                    <div className="font-semibold">{emp.fullName}</div>
+                    {emp.jobTitle && <div className="text-[11px] text-[var(--text-muted)]">{emp.jobTitle}</div>}
+                  </td>
                   <td className="py-3 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{emp.username}</td>
                   <td className="py-3 px-4">{ROLES.find((r) => r.id === emp.roleId)?.label[language]}</td>
                   <td className={`py-3 px-4 font-medium ${emp.isActive ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
@@ -1463,24 +1500,24 @@ export function EmployeesView({ state, language, orgId, branchId, actor, onUpdat
                   <td className="py-3 px-4 text-end whitespace-nowrap space-x-2 rtl:space-x-reverse">
                     <input
                       type="password"
-                      placeholder="PIN"
-                      value={pinDraft[emp.id] ?? ''}
-                      onChange={(e) => setPinDraft({ ...pinDraft, [emp.id]: e.target.value })}
-                      className="h-7 w-16 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+                      placeholder={isAr ? 'كلمة مرور جديدة' : 'New password'}
+                      value={pwDraft[emp.id] ?? ''}
+                      onChange={(e) => setPwDraft({ ...pwDraft, [emp.id]: e.target.value })}
+                      className="h-7 w-28 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
                       dir="ltr"
                     />
                     <button
                       type="button"
                       onClick={async () => {
-                        const res = await updateEmployeeSecurity(state, { orgId, branchId, actor, employeeId: emp.id, newPin: pinDraft[emp.id] ?? '' });
+                        const res = await updateEmployeeSecurity(state, { orgId, branchId, actor, employeeId: emp.id, newPin: pwDraft[emp.id] ?? '' });
                         if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
                         onUpdateState(res.state);
-                        setPinDraft({ ...pinDraft, [emp.id]: '' });
-                        setFeedback({ ok: true, text: isAr ? `تم تحديث رمز الدخول لـ ${emp.username}.` : `PIN updated for ${emp.username}.` });
+                        setPwDraft({ ...pwDraft, [emp.id]: '' });
+                        setFeedback({ ok: true, text: isAr ? `تمت إعادة تعيين كلمة المرور لـ ${emp.username}.` : `Password reset for ${emp.username}.` });
                       }}
                       className="text-[var(--accent)] hover:underline cursor-pointer"
                     >
-                      {isAr ? 'تعيين رمز' : 'Set PIN'}
+                      {isAr ? 'تعيين' : 'Reset'}
                     </button>
                     {emp.username !== actor && (
                       <button

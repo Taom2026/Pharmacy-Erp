@@ -213,8 +213,8 @@ export function DownloadPortalPage({
                   style={{ fontSize: 'clamp(2.1rem, 3.8vw, 3.25rem)' }}
                 >
                   {isAr
-                    ? 'حمّل نظام إدارة سلسلة الصيدليات مباشرة على جهازك'
-                    : 'Download Pharmacy Chain ERP directly for Windows'}
+                    ? `حمّل ${SYSTEM_BRAND.name} مباشرة على جهازك`
+                    : `Download ${SYSTEM_BRAND.name} directly for Windows`}
                 </h1>
 
                 <p className="text-[15px] md:text-base text-[var(--text-secondary)] leading-relaxed max-w-[54ch]">
@@ -342,8 +342,8 @@ export function DownloadPortalPage({
                     src={DESKTOP_SHOWCASE_URL}
                     alt={
                       isAr
-                        ? 'محطة عمل صيدلية عصرية تعمل بنظام Pharmacy Chain ERP'
-                        : 'Modern pharmacy dispensing desk running Pharmacy Chain ERP'
+                        ? `محطة عمل صيدلية عصرية تعمل بنظام ${SYSTEM_BRAND.name}`
+                        : `Modern pharmacy dispensing desk running ${SYSTEM_BRAND.name}`
                     }
                     referrerPolicy="no-referrer"
                     onError={() => setShowcaseFailed(true)}

@@ -33,6 +33,7 @@ interface DesktopHeaderProps {
   org: Organization;
   branches: Branch[];
   activeBranchId: string;
+  multiBranchEnabled: boolean;
   userFullName: string;
   activeRole: RoleId;
   activeModuleTitle: string;
@@ -55,6 +56,7 @@ export function DesktopHeader({
   org,
   branches,
   activeBranchId,
+  multiBranchEnabled,
   userFullName,
   activeRole,
   activeModuleTitle,
@@ -92,10 +94,10 @@ export function DesktopHeader({
         </button>
 
         <div className="flex items-center gap-2 text-sm min-w-0">
-          <span className="hidden lg:inline text-[var(--text-muted)] whitespace-nowrap truncate max-w-[180px]">
+          <span className="hidden sm:inline font-medium text-[var(--text-secondary)] whitespace-nowrap truncate max-w-[200px]">
             {isAr ? org.nameAr : org.nameEn}
           </span>
-          <span className="hidden lg:inline text-[var(--text-muted)]" aria-hidden="true">/</span>
+          <span className="hidden sm:inline text-[var(--text-muted)]" aria-hidden="true">/</span>
           <span className="font-semibold text-[var(--text-primary)] whitespace-nowrap truncate">
             {activeModuleTitle}
           </span>
@@ -116,7 +118,7 @@ export function DesktopHeader({
           </kbd>
         </button>
 
-        {branches.length > 0 && (
+        {multiBranchEnabled && branches.length > 0 && (
           <select
             value={activeBranchId}
             onChange={(e) => onChangeBranch(e.target.value)}

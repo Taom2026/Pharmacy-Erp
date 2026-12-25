@@ -1,5 +1,12 @@
 import { computeAuditHash, hashEmployeePin, nativeAuditAppend } from '../bridge/desktopBridge';
 import {
+  hashPasswordWithRandomSalt,
+  USERNAME_REGEX,
+  validateAdminPassword,
+  verifyPasswordPbkdf2,
+} from './adminAuthStore';
+import { ALL_PERMISSIONS } from './permissions';
+import {
   AuditLogEntry,
   BankAccount,
   Branch,
@@ -11,6 +18,7 @@ import {
   JournalLine,
   Organization,
   PaymentVoucher,
+  PermissionId,
   Prescription,
   Product,
   PurchaseInvoice,
@@ -25,6 +33,7 @@ import {
 import { createInitialErpState, ERP_SCHEMA_VERSION } from './seedData';
 
 const STORE_KEY = 'pharmacy_chain_erp_mvp_store_v1';
+const PRE_MIGRATION_BACKUP_KEY = 'pharmacy_chain_erp_backup_v1';
 
 export function localTodayIso(): string {
   const d = new Date();
@@ -34,6 +43,51 @@ export function localTodayIso(): string {
   return `${y}-${m}-${day}`;
 }
 
+export function resolveDefaultLocationId(state: ErpState, orgId?: string): string {
+  const configured = state.features?.defaultLocationId;
+  if (configured && state.branches.some((b) => b.id === configured && (!orgId || b.orgId === orgId))) {
+    return configured;
+  }
+  const firstActive = state.branches.find((b) => (!orgId || b.orgId === orgId) && b.isActive);
+  return firstActive?.id ?? state.branches.find((b) => !orgId || b.orgId === orgId)?.id ?? state.branches[0]?.id ?? 'br-krt-01';
+}
+
+export function isMultiBranchEnabled(state: ErpState): boolean {
+  return Boolean(state.features?.multiBranchEnabled);
+}
+
+/**
+ * Safely migrates v1 state snapshots to v2 without deleting any business records,
+ * employees, accounting entries, inventory batches, or audit history.
+ */
+export function migrateErpStateToLatest(parsed: ErpState): ErpState {
+  const firstOrg = parsed.organizations[0];
+  const defaultLoc = resolveDefaultLocationId(parsed, firstOrg?.id);
+  const existingFeatures = parsed.features;
+  return {
+    ...parsed,
+    schemaVersion: ERP_SCHEMA_VERSION,
+    features: {
+      multiBranchEnabled:
+        typeof existingFeatures?.multiBranchEnabled === 'boolean'
+          ? existingFeatures.multiBranchEnabled
+          : false,
+      defaultLocationId:
+        typeof existingFeatures?.defaultLocationId === 'string' && existingFeatures.defaultLocationId
+          ? existingFeatures.defaultLocationId
+          : defaultLoc,
+      updatedAt: existingFeatures?.updatedAt ?? new Date().toISOString(),
+      updatedBy: existingFeatures?.updatedBy ?? 'migration-v2',
+    },
+    purchaseReturns: Array.isArray(parsed.purchaseReturns) ? parsed.purchaseReturns : [],
+    salesReturns: Array.isArray(parsed.salesReturns) ? parsed.salesReturns : [],
+    branchTransfers: Array.isArray(parsed.branchTransfers) ? parsed.branchTransfers : [],
+    shiftHistory: Array.isArray(parsed.shiftHistory) ? parsed.shiftHistory : [],
+    vouchers: Array.isArray(parsed.vouchers) ? parsed.vouchers : [],
+    exchangeRates: Array.isArray(parsed.exchangeRates) ? parsed.exchangeRates : [],
+  };
+}
+
 export function loadErpState(): ErpState {
   try {
     const raw = localStorage.getItem(STORE_KEY);
@@ -41,7 +95,7 @@ export function loadErpState(): ErpState {
     const parsed = JSON.parse(raw) as ErpState;
     if (
       !parsed ||
-      parsed.schemaVersion !== ERP_SCHEMA_VERSION ||
+      (parsed.schemaVersion !== 1 && parsed.schemaVersion !== ERP_SCHEMA_VERSION) ||
       !Array.isArray(parsed.organizations) ||
       parsed.organizations.length === 0 ||
       !Array.isArray(parsed.branches) ||
@@ -56,15 +110,20 @@ export function loadErpState(): ErpState {
     ) {
       return createInitialErpState();
     }
-    return {
-      ...parsed,
-      purchaseReturns: Array.isArray(parsed.purchaseReturns) ? parsed.purchaseReturns : [],
-      salesReturns: Array.isArray(parsed.salesReturns) ? parsed.salesReturns : [],
-      branchTransfers: Array.isArray(parsed.branchTransfers) ? parsed.branchTransfers : [],
-      shiftHistory: Array.isArray(parsed.shiftHistory) ? parsed.shiftHistory : [],
-      vouchers: Array.isArray(parsed.vouchers) ? parsed.vouchers : [],
-      exchangeRates: Array.isArray(parsed.exchangeRates) ? parsed.exchangeRates : [],
-    };
+    if (parsed.schemaVersion < ERP_SCHEMA_VERSION) {
+      try {
+        // Keep a pre-migration rollback snapshot before upgrading in place
+        if (!localStorage.getItem(PRE_MIGRATION_BACKUP_KEY)) {
+          localStorage.setItem(PRE_MIGRATION_BACKUP_KEY, raw);
+        }
+      } catch {
+        // Ignore quota errors on optional backup snapshot
+      }
+      const migrated = migrateErpStateToLatest(parsed);
+      saveErpState(migrated);
+      return migrated;
+    }
+    return migrateErpStateToLatest(parsed);
   } catch {
     return createInitialErpState();
   }
@@ -1405,7 +1464,7 @@ export function restoreErpStateFromJson(rawJson: string): { ok: true; state: Erp
     if (
       !parsed ||
       typeof parsed !== 'object' ||
-      parsed.schemaVersion !== ERP_SCHEMA_VERSION ||
+      (parsed.schemaVersion !== 1 && parsed.schemaVersion !== ERP_SCHEMA_VERSION) ||
       !Array.isArray(parsed.organizations) ||
       parsed.organizations.length === 0 ||
       !Array.isArray(parsed.branches) ||
@@ -1428,15 +1487,7 @@ export function restoreErpStateFromJson(rawJson: string): { ok: true; state: Erp
     ) {
       return { ok: false, error: 'Invalid or incompatible backup structure: missing required ERP tables or schemaVersion mismatch' };
     }
-    const normalized: ErpState = {
-      ...parsed,
-      purchaseReturns: Array.isArray(parsed.purchaseReturns) ? parsed.purchaseReturns : [],
-      salesReturns: Array.isArray(parsed.salesReturns) ? parsed.salesReturns : [],
-      branchTransfers: Array.isArray(parsed.branchTransfers) ? parsed.branchTransfers : [],
-      shiftHistory: Array.isArray(parsed.shiftHistory) ? parsed.shiftHistory : [],
-      vouchers: Array.isArray(parsed.vouchers) ? parsed.vouchers : [],
-      exchangeRates: Array.isArray(parsed.exchangeRates) ? parsed.exchangeRates : [],
-    };
+    const normalized = migrateErpStateToLatest(parsed);
     saveErpState(normalized);
     return { ok: true, state: normalized };
   } catch {
@@ -1538,8 +1589,12 @@ export async function addEmployeeLicensed(
     username: string;
     fullName: string;
     roleId: RoleId;
+    jobTitle?: string;
     phone: string;
     pin: string;
+    mustChangePassword?: boolean;
+    customPermissions?: PermissionId[];
+    assignedLocationId?: string | null;
     actor: string;
   }
 ): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
@@ -1550,32 +1605,47 @@ export async function addEmployeeLicensed(
     return { ok: false, error: `User license limit reached (${used}/${org.maxUsers})` };
   }
   const uname = input.username.trim().toLowerCase();
+  if (!USERNAME_REGEX.test(uname)) {
+    return { ok: false, error: 'Username must be 3–32 characters (letters, numbers, ., _, -)' };
+  }
   if (state.employees.some((e) => e.orgId === input.orgId && e.username.toLowerCase() === uname)) {
     return { ok: false, error: `Username "${uname}" already exists` };
   }
-  if (input.pin.trim().length < 4) {
-    return { ok: false, error: 'PIN must be at least 4 characters' };
+  const pwCheck = validateAdminPassword(input.pin);
+  if (!pwCheck.ok) {
+    return { ok: false, error: pwCheck.errorEn };
   }
-  const pinHash = await hashEmployeePin(input.pin, input.orgId, uname);
+  const hashed = await hashPasswordWithRandomSalt(input.pin);
+  const validPermSet = new Set<PermissionId>(ALL_PERMISSIONS);
+  const sanitizedPerms = Array.isArray(input.customPermissions)
+    ? input.customPermissions.filter((p) => validPermSet.has(p))
+    : undefined;
   const emp: Employee = {
     id: makeId('emp'),
     orgId: input.orgId,
-    branchId: input.branchId,
+    branchId: input.assignedLocationId || input.branchId,
     username: uname,
     fullName: input.fullName.trim(),
+    jobTitle: input.jobTitle?.trim() ?? '',
     roleId: input.roleId,
     phone: input.phone.trim() || '-',
     isActive: true,
-    pinHash,
+    passwordHashHex: hashed.passwordHashHex,
+    saltHex: hashed.saltHex,
+    passwordIterations: hashed.iterations,
+    mustChangePassword: input.mustChangePassword ?? true,
+    customPermissions: sanitizedPerms,
+    assignedLocationId: input.assignedLocationId ?? null,
+    lastLoginAt: null,
   };
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
     orgId: input.orgId,
     branchId: input.branchId,
     actor: input.actor,
-    action: 'EMPLOYEE_CREATED',
+    action: 'USER_CREATED',
     resourceType: 'employee',
     resourceId: emp.username,
-    summary: `Created employee ${emp.fullName} (${emp.roleId})`,
+    summary: `Created user ${emp.fullName} (${emp.username}, role=${emp.roleId})`,
     eventType: 'employee.created',
   });
   return {
@@ -1583,6 +1653,133 @@ export async function addEmployeeLicensed(
     state: {
       ...state,
       employees: [...state.employees, emp],
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function verifyEmployeePassword(emp: Employee, password: string): Promise<boolean> {
+  if (emp.passwordHashHex && emp.saltHex && emp.passwordIterations) {
+    return verifyPasswordPbkdf2(password, emp.saltHex, emp.passwordHashHex, emp.passwordIterations);
+  }
+  if (emp.pinHash) {
+    const legacy = await hashEmployeePin(password, emp.orgId, emp.username);
+    return legacy === emp.pinHash;
+  }
+  return false;
+}
+
+export async function updateEmployeeAccount(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    employeeId: string;
+    fullName?: string;
+    username?: string;
+    jobTitle?: string;
+    phone?: string;
+    roleId?: RoleId;
+    isActive?: boolean;
+    assignedLocationId?: string | null;
+    customPermissions?: PermissionId[];
+    newPassword?: string;
+    mustChangePassword?: boolean;
+  }
+): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
+  const emp = state.employees.find((e) => e.id === input.employeeId && e.orgId === input.orgId);
+  if (!emp) return { ok: false, error: 'Employee not found' };
+
+  let nextUsername = emp.username;
+  if (input.username !== undefined) {
+    const uname = input.username.trim().toLowerCase();
+    if (!USERNAME_REGEX.test(uname)) {
+      return { ok: false, error: 'Username must be 3–32 characters (letters, numbers, ., _, -)' };
+    }
+    if (
+      uname !== emp.username.toLowerCase() &&
+      state.employees.some((e) => e.orgId === input.orgId && e.id !== emp.id && e.username.toLowerCase() === uname)
+    ) {
+      return { ok: false, error: `Username "${uname}" already exists` };
+    }
+    nextUsername = uname;
+  }
+
+  let nextHash = emp.passwordHashHex;
+  let nextSalt = emp.saltHex;
+  let nextIter = emp.passwordIterations;
+  let nextLegacyPin = emp.pinHash;
+  let nextMustChange = emp.mustChangePassword;
+
+  if (input.newPassword !== undefined && input.newPassword !== '') {
+    const pwCheck = validateAdminPassword(input.newPassword);
+    if (!pwCheck.ok) {
+      return { ok: false, error: pwCheck.errorEn };
+    }
+    const hashed = await hashPasswordWithRandomSalt(input.newPassword);
+    nextHash = hashed.passwordHashHex;
+    nextSalt = hashed.saltHex;
+    nextIter = hashed.iterations;
+    nextLegacyPin = undefined;
+    nextMustChange = input.mustChangePassword ?? true;
+  } else if (input.mustChangePassword !== undefined) {
+    nextMustChange = input.mustChangePassword;
+  }
+
+  const validPermSet = new Set<PermissionId>(ALL_PERMISSIONS);
+  const nextPerms =
+    input.customPermissions !== undefined
+      ? input.customPermissions.filter((p) => validPermSet.has(p))
+      : emp.customPermissions;
+
+  const updatedEmp: Employee = {
+    ...emp,
+    username: nextUsername,
+    fullName: input.fullName !== undefined && input.fullName.trim() ? input.fullName.trim() : emp.fullName,
+    jobTitle: input.jobTitle !== undefined ? input.jobTitle.trim() : emp.jobTitle,
+    phone: input.phone !== undefined ? input.phone.trim() || '-' : emp.phone,
+    roleId: input.roleId ?? emp.roleId,
+    isActive: input.isActive !== undefined ? input.isActive : emp.isActive,
+    assignedLocationId:
+      input.assignedLocationId !== undefined ? input.assignedLocationId : emp.assignedLocationId,
+    branchId:
+      input.assignedLocationId && state.branches.some((b) => b.id === input.assignedLocationId && b.orgId === input.orgId)
+        ? input.assignedLocationId
+        : emp.branchId,
+    customPermissions: nextPerms,
+    passwordHashHex: nextHash,
+    saltHex: nextSalt,
+    passwordIterations: nextIter,
+    pinHash: nextLegacyPin,
+    mustChangePassword: nextMustChange,
+  };
+
+  const action =
+    input.newPassword
+      ? 'USER_PASSWORD_RESET'
+      : input.customPermissions !== undefined || input.roleId !== undefined
+        ? 'USER_PERMISSIONS_UPDATED'
+        : input.isActive !== undefined && input.isActive !== emp.isActive
+          ? 'USER_STATUS_CHANGED'
+          : 'USER_UPDATED';
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action,
+    resourceType: 'employee',
+    resourceId: updatedEmp.username,
+    summary: `Updated user ${updatedEmp.username} (action=${action}, active=${String(updatedEmp.isActive)}, role=${updatedEmp.roleId})`,
+    eventType: 'employee.updated',
+  });
+  return {
+    ok: true,
+    state: {
+      ...state,
+      employees: state.employees.map((e) => (e.id === emp.id ? updatedEmp : e)),
       auditLogs: [audit, ...state.auditLogs],
       outbox: [outboxEvent, ...state.outbox],
     },
@@ -1600,36 +1797,72 @@ export async function updateEmployeeSecurity(
     newPin?: string;
   }
 ): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
-  const emp = state.employees.find((e) => e.id === input.employeeId && e.orgId === input.orgId);
-  if (!emp) return { ok: false, error: 'Employee not found' };
-  if (input.newPin !== undefined && input.newPin.trim().length < 4) {
-    return { ok: false, error: 'PIN must be at least 4 characters' };
-  }
-  const pinHash =
-    input.newPin !== undefined ? await hashEmployeePin(input.newPin, emp.orgId, emp.username) : emp.pinHash;
-  const nextActive = input.isActive !== undefined ? input.isActive : emp.isActive;
+  return updateEmployeeAccount(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    employeeId: input.employeeId,
+    isActive: input.isActive,
+    newPassword: input.newPin,
+    mustChangePassword: input.newPin ? true : undefined,
+  });
+}
+
+export async function appendSecurityAuditEvent(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    action: string;
+    resourceType: string;
+    resourceId: string;
+    summary: string;
+  },
+): Promise<ErpState> {
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    ...input,
+    eventType: `security.${input.action.toLowerCase()}`,
+  });
+  return {
+    ...state,
+    auditLogs: [audit, ...state.auditLogs],
+    outbox: [outboxEvent, ...state.outbox],
+  };
+}
+
+export async function setMultiBranchMode(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    enabled: boolean;
+  },
+): Promise<ErpState> {
+  const defaultLocationId = resolveDefaultLocationId(state, input.orgId);
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
     orgId: input.orgId,
     branchId: input.branchId,
     actor: input.actor,
-    action: input.newPin ? 'EMPLOYEE_PIN_RESET' : 'EMPLOYEE_STATUS_CHANGED',
-    resourceType: 'employee',
-    resourceId: emp.username,
-    summary: input.newPin
-      ? `Reset access PIN for ${emp.username}`
-      : `Set ${emp.username} active=${String(nextActive)}`,
-    eventType: 'employee.updated',
+    action: 'BRANCH_MODE_CHANGED',
+    resourceType: 'system_features',
+    resourceId: 'multi_branch_enabled',
+    summary: input.enabled
+      ? 'Activated Multi-Branch Mode (all existing records preserved)'
+      : 'Switched to Single Pharmacy Mode (all branch references preserved internally)',
+    eventType: 'system.features_updated',
   });
   return {
-    ok: true,
-    state: {
-      ...state,
-      employees: state.employees.map((e) =>
-        e.id === emp.id ? { ...e, isActive: nextActive, pinHash } : e
-      ),
-      auditLogs: [audit, ...state.auditLogs],
-      outbox: [outboxEvent, ...state.outbox],
+    ...state,
+    features: {
+      multiBranchEnabled: input.enabled,
+      defaultLocationId,
+      updatedAt: new Date().toISOString(),
+      updatedBy: input.actor,
     },
+    auditLogs: [audit, ...state.auditLogs],
+    outbox: [outboxEvent, ...state.outbox],
   };
 }
 

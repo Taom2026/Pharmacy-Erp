@@ -18,12 +18,15 @@ import {
   Wallet,
 } from 'lucide-react';
 import { ERP_MODULES } from '../data/architectureData';
-import { ErpModuleId, Language, RoleId } from '../types/erp';
+import { canAccessModule } from '../store/permissions';
+import { ErpModuleId, Language, PermissionId } from '../types/erp';
 
 interface DesktopSidebarProps {
   language: Language;
   collapsed: boolean;
-  activeRole: RoleId;
+  permissions: Set<PermissionId>;
+  multiBranchEnabled: boolean;
+  isSystemAdmin: boolean;
   activeModule: ErpModuleId;
   pendingSyncCount: number;
   onSelectModule: (id: ErpModuleId) => void;
@@ -52,12 +55,16 @@ const MODULE_ICONS: Record<string, React.ComponentType<{ className?: string; str
 export function DesktopSidebar({
   language,
   collapsed,
-  activeRole,
+  permissions,
+  multiBranchEnabled,
+  isSystemAdmin,
   activeModule,
   pendingSyncCount,
   onSelectModule,
 }: DesktopSidebarProps) {
-  const authorizedModules = ERP_MODULES.filter((m) => m.permissions[activeRole] !== 'None');
+  const authorizedModules = ERP_MODULES.filter((m) =>
+    canAccessModule(m.id, permissions, { multiBranchEnabled, isSystemAdmin }),
+  );
   const isAr = language === 'ar';
 
   return (

@@ -15,7 +15,8 @@ import {
 } from 'lucide-react';
 import { formatMoneyMinor } from '../bridge/desktopBridge';
 import { ERP_MODULES } from '../data/architectureData';
-import { ErpModuleId, ErpState, Language, RoleId, Theme } from '../types/erp';
+import { canAccessModule } from '../store/permissions';
+import { ErpModuleId, ErpState, Language, PermissionId, RoleId, Theme } from '../types/erp';
 
 interface CommandPaletteProps {
   open: boolean;
@@ -26,6 +27,9 @@ interface CommandPaletteProps {
   theme: Theme;
   isOnline: boolean;
   roleId: RoleId;
+  permissions: Set<PermissionId>;
+  multiBranchEnabled: boolean;
+  isSystemAdmin: boolean;
   onNavigate: (mod: ErpModuleId) => void;
   onToggleLanguage: () => void;
   onToggleTheme: () => void;
@@ -52,6 +56,9 @@ export function CommandPalette({
   theme,
   isOnline,
   roleId,
+  permissions,
+  multiBranchEnabled,
+  isSystemAdmin,
   onNavigate,
   onToggleLanguage,
   onToggleTheme,
@@ -73,8 +80,11 @@ export function CommandPalette({
   }, [open]);
 
   const authorizedModules = useMemo(
-    () => ERP_MODULES.filter((m) => m.permissions[roleId] !== 'None'),
-    [roleId]
+    () =>
+      ERP_MODULES.filter((m) =>
+        canAccessModule(m.id, permissions, { multiBranchEnabled, isSystemAdmin }),
+      ),
+    [permissions, multiBranchEnabled, isSystemAdmin]
   );
 
   const canAccess = (mod: ErpModuleId) => authorizedModules.some((m) => m.id === mod);

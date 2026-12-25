@@ -12,6 +12,7 @@ import { DesktopSidebar } from './components/DesktopSidebar';
 import { DesktopStatusBar } from './components/DesktopStatusBar';
 import { DownloadPortalPage } from './components/DownloadPortalPage';
 import { FirstRunSetupScreen } from './components/FirstRunSetupScreen';
+import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { PharmacyEmblem, TitleBar } from './components/TitleBar';
 import {
@@ -33,7 +34,6 @@ import {
   SuppliersView,
 } from './components/erp/FinanceAdminViews';
 import {
-  AuditLogsView,
   ReportsView,
   SettingsView,
 } from './components/erp/SystemOpsViews';
@@ -42,6 +42,7 @@ import { ERP_MODULES } from './data/architectureData';
 import { translations } from './data/translations';
 import {
   isAdminInitialized,
+  loadAllSystemAdmins,
   StoredAdminAccount,
 } from './store/adminAuthStore';
 import {
@@ -52,7 +53,18 @@ import {
   resolveBrandName,
   saveBranding,
 } from './store/brandingStore';
-import { loadErpState, saveErpState } from './store/erpStore';
+import {
+  appendSecurityAuditEvent,
+  isMultiBranchEnabled,
+  loadErpState,
+  resolveDefaultLocationId,
+  saveErpState,
+  updateEmployeeAccount,
+} from './store/erpStore';
+import {
+  canAccessModule,
+  resolveEffectivePermissions,
+} from './store/permissions';
 import {
   APP_VERSION,
   checkForCloudUpdate,
@@ -71,6 +83,8 @@ interface Session {
   username: string;
   fullName: string;
   roleId: RoleId;
+  isSystemAdmin: boolean;
+  mustChangePassword?: boolean;
 }
 
 export default function App() {
@@ -103,7 +117,20 @@ export default function App() {
     if (!isDesktopRuntime) return null;
     try {
       const saved = localStorage.getItem('pharmacy_erp_session_v1');
-      return saved ? (JSON.parse(saved) as Session) : null;
+      if (!saved) return null;
+      const parsed = JSON.parse(saved) as Partial<Session>;
+      if (!parsed.userId || !parsed.username || !parsed.orgId || !parsed.roleId) return null;
+      const matchesAdmin = loadAllSystemAdmins().some((a) => a.id === parsed.userId);
+      return {
+        orgId: parsed.orgId,
+        branchId: parsed.branchId || 'br-krt-01',
+        userId: parsed.userId,
+        username: parsed.username,
+        fullName: parsed.fullName || parsed.username,
+        roleId: parsed.roleId,
+        isSystemAdmin: typeof parsed.isSystemAdmin === 'boolean' ? parsed.isSystemAdmin : matchesAdmin,
+        mustChangePassword: Boolean(parsed.mustChangePassword),
+      };
     } catch {
       return null;
     }
@@ -204,56 +231,26 @@ export default function App() {
     saveErpState(next);
   };
 
-  const handleSetupComplete = ({
+  const handleSetupComplete = async ({
     account,
     updatedBranding,
   }: {
     account: StoredAdminAccount;
     updatedBranding: PharmacyBranding;
   }) => {
-    // Sync the initial owner employee record with the newly created admin username & full name
-    const nextEmployees = erpState.employees.some((e) => e.id === account.userId)
-      ? erpState.employees.map((e) =>
-          e.id === account.userId
-            ? {
-                ...e,
-                orgId: account.orgId,
-                branchId: account.branchId,
-                username: account.username,
-                fullName: account.fullName,
-                roleId: 'owner' as RoleId,
-                isActive: true,
-              }
-            : e,
-        )
-      : [
-          {
-            id: account.userId,
-            orgId: account.orgId,
-            branchId: account.branchId,
-            username: account.username,
-            fullName: account.fullName,
-            roleId: 'owner' as RoleId,
-            phone: '-',
-            isActive: true,
-          },
-          ...erpState.employees,
-        ];
-    const nextState: ErpState = {
-      ...erpState,
-      employees: nextEmployees,
-    };
-    handleUpdateState(nextState);
-    handleUpdateBranding(updatedBranding);
-    setAdminConfigured(true);
-    handleLogin({
+    // Keep System Administrator decoupled from ordinary employee records.
+    const audited = await appendSecurityAuditEvent(erpState, {
       orgId: account.orgId,
       branchId: account.branchId,
-      userId: account.userId,
-      username: account.username,
-      fullName: account.fullName,
-      roleId: 'owner',
+      actor: account.username,
+      action: 'SYSTEM_ADMIN_PROVISIONED',
+      resourceType: 'system_admin',
+      resourceId: account.id,
+      summary: `Initial System Administrator "${account.username}" provisioned with one-time temporary password`,
     });
+    handleUpdateState(audited);
+    handleUpdateBranding(updatedBranding);
+    setAdminConfigured(true);
   };
 
   const handleLogin = (newSession: Session) => {
@@ -266,7 +263,39 @@ export default function App() {
     }
   };
 
+  const handleAuthEvent = (evt: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    action: 'LOGIN_SUCCESS' | 'LOGIN_FAILED';
+    summary: string;
+  }) => {
+    void (async () => {
+      const next = await appendSecurityAuditEvent(erpState, {
+        ...evt,
+        resourceType: 'auth_session',
+        resourceId: evt.actor,
+      });
+      handleUpdateState(next);
+    })();
+  };
+
   const handleLogout = () => {
+    if (session) {
+      const current = session;
+      void (async () => {
+        const next = await appendSecurityAuditEvent(erpState, {
+          orgId: current.orgId,
+          branchId: current.branchId,
+          actor: current.username,
+          action: 'LOGOUT',
+          resourceType: 'auth_session',
+          resourceId: current.username,
+          summary: `User "${current.username}" signed out`,
+        });
+        handleUpdateState(next);
+      })();
+    }
     setSession(null);
     try {
       localStorage.removeItem('pharmacy_erp_session_v1');
@@ -277,6 +306,18 @@ export default function App() {
 
   useEffect(() => {
     if (!session) return;
+    if (session.isSystemAdmin) {
+      const adm = loadAllSystemAdmins().find((a) => a.id === session.userId);
+      if (!adm || !adm.isActive) {
+        setSession(null);
+        try {
+          localStorage.removeItem('pharmacy_erp_session_v1');
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      return;
+    }
     const emp = erpState.employees.find(
       (e) => e.id === session.userId && e.orgId === session.orgId
     );
@@ -320,21 +361,17 @@ export default function App() {
     );
   }
 
-  // First launch inside the Windows Desktop app requires creating an admin username & password.
+  // First launch inside the Windows Desktop app auto-provisions the System Administrator with a one-time temp password.
   if (!adminConfigured) {
     const initialOrg = erpState.organizations[0];
-    const initialBranch =
-      erpState.branches.find((b) => b.orgId === initialOrg?.id) ?? erpState.branches[0];
+    const defaultLocId = resolveDefaultLocationId(erpState, initialOrg?.id);
     return (
       <FirstRunSetupScreen
         language={language}
-        theme={theme}
         branding={branding}
         initialOrg={initialOrg}
-        initialBranchId={initialBranch?.id ?? 'br-krt-01'}
-        onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
-        onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
-        onSetupComplete={handleSetupComplete}
+        initialBranchId={defaultLocId}
+        onSetupComplete={(payload) => void handleSetupComplete(payload)}
       />
     );
   }
@@ -344,24 +381,88 @@ export default function App() {
       <LoginScreen
         state={erpState}
         language={language}
-        theme={theme}
-        isOnline={isOnline}
         branding={branding}
-        onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
-        onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
-        onToggleOnline={() => setIsOnline((p) => !p)}
         onLogin={handleLogin}
+        onAuthEvent={handleAuthEvent}
       />
     );
   }
 
+  // Enforce mandatory password rotation before granting access to the workspace.
+  if (session.mustChangePassword) {
+    return (
+      <ForcePasswordChangeScreen
+        language={language}
+        isSystemAdmin={session.isSystemAdmin}
+        adminId={session.isSystemAdmin ? session.userId : undefined}
+        currentUsername={session.username}
+        currentFullName={session.fullName}
+        onCancelLogout={handleLogout}
+        onComplete={async ({ username, fullName, newPassword }) => {
+          let nextState = erpState;
+          if (!session.isSystemAdmin && newPassword) {
+            const updated = await updateEmployeeAccount(nextState, {
+              orgId: session.orgId,
+              branchId: session.branchId,
+              actor: session.username,
+              employeeId: session.userId,
+              newPassword,
+              mustChangePassword: false,
+            });
+            if (updated.ok) nextState = updated.state;
+          }
+          nextState = await appendSecurityAuditEvent(nextState, {
+            orgId: session.orgId,
+            branchId: session.branchId,
+            actor: username,
+            action: 'PASSWORD_CHANGED',
+            resourceType: session.isSystemAdmin ? 'system_admin' : 'employee',
+            resourceId: session.userId,
+            summary: `User "${username}" completed mandatory temporary password change`,
+          });
+          handleUpdateState(nextState);
+          const nextSession: Session = {
+            ...session,
+            username,
+            fullName,
+            mustChangePassword: false,
+          };
+          handleLogin(nextSession);
+        }}
+      />
+    );
+  }
+
+  const multiBranchEnabled = isMultiBranchEnabled(erpState);
   const org = erpState.organizations.find((o) => o.id === session.orgId) ?? erpState.organizations[0];
   const orgBranches = erpState.branches.filter((b) => b.orgId === org.id);
-  const activeBranch = orgBranches.find((b) => b.id === session.branchId) ?? orgBranches[0];
+  const defaultLocationId = resolveDefaultLocationId(erpState, org.id);
+  const activeEmployee = session.isSystemAdmin
+    ? undefined
+    : erpState.employees.find((e) => e.id === session.userId && e.orgId === org.id);
+  const resolvedBranchId = multiBranchEnabled
+    ? (activeEmployee?.assignedLocationId && orgBranches.some((b) => b.id === activeEmployee.assignedLocationId)
+        ? activeEmployee.assignedLocationId
+        : session.branchId)
+    : defaultLocationId;
+  const activeBranch =
+    orgBranches.find((b) => b.id === resolvedBranchId) ??
+    orgBranches.find((b) => b.id === defaultLocationId) ??
+    orgBranches[0];
   const pendingSyncCount = erpState.outbox.filter(
     (e) => e.orgId === org.id && (e.status === 'pending' || e.status === 'retry_wait')
   ).length;
-  const authorizedModules = ERP_MODULES.filter((m) => m.permissions[session.roleId] !== 'None');
+  const effectivePermissions = resolveEffectivePermissions(
+    session.roleId,
+    activeEmployee?.customPermissions,
+    session.isSystemAdmin,
+  );
+  const authorizedModules = ERP_MODULES.filter((m) =>
+    canAccessModule(m.id, effectivePermissions, {
+      multiBranchEnabled,
+      isSystemAdmin: session.isSystemAdmin,
+    }),
+  );
   const isModuleAuthorized = authorizedModules.some((m) => m.id === activeModule);
   const effectiveModule = isModuleAuthorized ? activeModule : (authorizedModules[0]?.id ?? 'dashboard');
   const activeModuleTitle =
@@ -498,7 +599,9 @@ export default function App() {
           <DesktopSidebar
             language={language}
             collapsed={sidebarCollapsed}
-            activeRole={session.roleId}
+            permissions={effectivePermissions}
+            multiBranchEnabled={multiBranchEnabled}
+            isSystemAdmin={session.isSystemAdmin}
             activeModule={activeModule}
             pendingSyncCount={pendingSyncCount}
             onSelectModule={setActiveModule}
@@ -513,6 +616,7 @@ export default function App() {
               org={org}
               branches={orgBranches}
               activeBranchId={activeBranch.id}
+              multiBranchEnabled={multiBranchEnabled}
               userFullName={session.fullName}
               activeRole={session.roleId}
               activeModuleTitle={activeModuleTitle}
@@ -532,8 +636,8 @@ export default function App() {
             <main className="flex-1 overflow-y-auto px-5 py-6 md:px-7">
               <div className="max-w-[1320px] mx-auto space-y-5">
                 {effectiveModule === 'dashboard' && <DashboardView {...sharedProps} />}
-                {effectiveModule === 'organizations' && <OrganizationsView {...sharedProps} />}
-                {effectiveModule === 'branches' && <BranchesView {...sharedProps} />}
+                {effectiveModule === 'organizations' && multiBranchEnabled && <OrganizationsView {...sharedProps} />}
+                {effectiveModule === 'branches' && multiBranchEnabled && <BranchesView {...sharedProps} />}
                 {effectiveModule === 'products' && <ProductsView {...sharedProps} />}
                 {effectiveModule === 'inventory' && <InventoryView {...sharedProps} />}
                 {effectiveModule === 'purchasing' && <PurchasingView {...sharedProps} />}
@@ -548,9 +652,6 @@ export default function App() {
                 {effectiveModule === 'reports' && (
                   <ReportsView state={erpState} language={language} orgId={org.id} />
                 )}
-                {effectiveModule === 'audit_logs' && (
-                  <AuditLogsView state={erpState} language={language} orgId={org.id} />
-                )}
                 {effectiveModule === 'settings' && (
                   <SettingsView
                     state={erpState}
@@ -558,12 +659,30 @@ export default function App() {
                     theme={theme}
                     isOnline={isOnline}
                     orgId={org.id}
+                    branchId={activeBranch.id}
+                    actor={session.username}
+                    currentUserId={session.userId}
+                    isSystemAdmin={session.isSystemAdmin}
+                    permissions={effectivePermissions}
                     branding={branding}
                     onOpenBranding={
-                      canManageOrgBranding(session.roleId)
+                      session.isSystemAdmin || canManageOrgBranding(session.roleId)
                         ? () => setShowBrandingModal(true)
                         : undefined
                     }
+                    onCurrentAdminUpdated={(adm) => {
+                      const nextSession: Session = {
+                        ...session,
+                        username: adm.username,
+                        fullName: adm.displayName,
+                      };
+                      setSession(nextSession);
+                      try {
+                        localStorage.setItem('pharmacy_erp_session_v1', JSON.stringify(nextSession));
+                      } catch {
+                        // Ignore storage errors
+                      }
+                    }}
                     onUpdateFound={setAvailableUpdateVersion}
                     onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
                     onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
@@ -652,6 +771,9 @@ export default function App() {
         theme={theme}
         isOnline={isOnline}
         roleId={session.roleId}
+        permissions={effectivePermissions}
+        multiBranchEnabled={multiBranchEnabled}
+        isSystemAdmin={session.isSystemAdmin}
         onNavigate={(mod) => {
           if (authorizedModules.some((m) => m.id === mod)) setActiveModule(mod);
         }}
@@ -661,7 +783,7 @@ export default function App() {
         onOpenDocs={() => setShowDocsModal(true)}
         onLogout={handleLogout}
       />
-      {canManageOrgBranding(session.roleId) && (
+      {(session.isSystemAdmin || canManageOrgBranding(session.roleId)) && (
         <BrandingCustomizerModal
           open={showBrandingModal}
           language={language}

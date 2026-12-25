@@ -5,7 +5,7 @@ import { Language, Organization, RoleId, Theme } from '../types/erp';
  * Organizations customize their own name and logo separately.
  */
 export const SYSTEM_BRAND = Object.freeze({
-  name: 'Pharmacy Chain ERP',
+  name: 'TOM Pharmacy ERP',
   version: '0.4.1',
 } as const);
 

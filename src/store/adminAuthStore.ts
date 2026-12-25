@@ -1,8 +1,11 @@
-// First-time System Administrator Credential Store
+// Separate System Administrator Account Store (decoupled from ordinary employee records).
 // Uses Web Crypto PBKDF2-SHA256 with a random 16-byte salt and 120,000 iterations.
-// Never stores plaintext passwords or hardcoded fallback credentials.
+// Automatically provisions a default "admin" account on first launch with a unique
+// cryptographically random temporary password (never hardcoded) and enforces password
+// change on first login.
 
 export const ADMIN_AUTH_STORAGE_KEY = 'pharmacy_erp_admin_auth_v1';
+export const SYSTEM_ADMINS_STORAGE_KEY = 'pharmacy_erp_system_admins_v2';
 const PBKDF2_ITERATIONS = 120_000;
 const SALT_BYTES = 16;
 const DERIVED_KEY_BITS = 256;
@@ -10,17 +13,24 @@ const DERIVED_KEY_BITS = 256;
 export const USERNAME_REGEX = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 
 export interface StoredAdminAccount {
-  version: 1;
+  version: 2;
+  id: string;
   userId: string;
   orgId: string;
   branchId: string;
   username: string;
+  displayName: string;
+  /** Alias kept for backward compatibility with existing callers. */
   fullName: string;
   saltHex: string;
   passwordHashHex: string;
   iterations: number;
+  isPrimary: boolean;
+  isActive: boolean;
+  mustChangePassword: boolean;
   createdAt: string;
   updatedAt: string;
+  lastLoginAt: string | null;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -38,7 +48,7 @@ function hexToBytes(hex: string): Uint8Array | null {
   return out;
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+export function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) {
@@ -47,10 +57,10 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function derivePbkdf2Hex(
+export async function derivePasswordHashPbkdf2(
   password: string,
   salt: Uint8Array,
-  iterations: number,
+  iterations: number = PBKDF2_ITERATIONS,
 ): Promise<string> {
   if (typeof crypto === 'undefined' || !crypto.subtle) {
     throw new Error('Secure Web Crypto API (PBKDF2) is unavailable in this runtime.');
@@ -75,7 +85,72 @@ async function derivePbkdf2Hex(
   return bytesToHex(new Uint8Array(bits));
 }
 
-export function validateAdminUsername(raw: string): { ok: true; username: string } | { ok: false; errorAr: string; errorEn: string } {
+export async function hashPasswordWithRandomSalt(
+  password: string,
+): Promise<{ passwordHashHex: string; saltHex: string; iterations: number }> {
+  const salt = new Uint8Array(SALT_BYTES);
+  crypto.getRandomValues(salt);
+  const passwordHashHex = await derivePasswordHashPbkdf2(password, salt, PBKDF2_ITERATIONS);
+  return {
+    passwordHashHex,
+    saltHex: bytesToHex(salt),
+    iterations: PBKDF2_ITERATIONS,
+  };
+}
+
+export async function verifyPasswordPbkdf2(
+  password: string,
+  saltHex: string,
+  expectedHashHex: string,
+  iterations: number,
+): Promise<boolean> {
+  const salt = hexToBytes(saltHex);
+  if (!salt || expectedHashHex.length !== 64 || iterations < 50_000) return false;
+  try {
+    const derived = await derivePasswordHashPbkdf2(password, salt, iterations);
+    return constantTimeEqual(derived, expectedHashHex);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Generates a unique, cryptographically strong temporary password using unambiguous characters.
+ * Guarantees at least one uppercase letter, one lowercase letter, one digit, and one symbol.
+ */
+export function generateTemporaryPassword(length = 14): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnpqrstuvwxyz';
+  const digits = '23456789';
+  const symbols = '!@#$%&*-_';
+  const all = upper + lower + digits + symbols;
+
+  const pick = (pool: string): string => {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return pool[buf[0] % pool.length];
+  };
+
+  const chars: string[] = [pick(upper), pick(lower), pick(digits), pick(symbols)];
+  while (chars.length < Math.max(12, length)) {
+    chars.push(pick(all));
+  }
+
+  // Fisher-Yates shuffle using CSPRNG
+  for (let i = chars.length - 1; i > 0; i--) {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    const j = buf[0] % (i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
+export function validateAdminUsername(
+  raw: string,
+): { ok: true; username: string } | { ok: false; errorAr: string; errorEn: string } {
   const normalized = raw.trim().toLowerCase();
   if (!USERNAME_REGEX.test(normalized)) {
     return {
@@ -87,7 +162,9 @@ export function validateAdminUsername(raw: string): { ok: true; username: string
   return { ok: true, username: normalized };
 }
 
-export function validateAdminPassword(password: string): { ok: true } | { ok: false; errorAr: string; errorEn: string } {
+export function validateAdminPassword(
+  password: string,
+): { ok: true } | { ok: false; errorAr: string; errorEn: string } {
   if (password.length < 8) {
     return {
       ok: false,
@@ -112,108 +189,143 @@ export function validateAdminPassword(password: string): { ok: true } | { ok: fa
   return { ok: true };
 }
 
-export function loadStoredAdminAccount(): StoredAdminAccount | null {
-  try {
-    const raw = localStorage.getItem(ADMIN_AUTH_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredAdminAccount>;
-    if (
-      !parsed ||
-      parsed.version !== 1 ||
-      typeof parsed.userId !== 'string' ||
-      typeof parsed.orgId !== 'string' ||
-      typeof parsed.branchId !== 'string' ||
-      typeof parsed.username !== 'string' ||
-      typeof parsed.fullName !== 'string' ||
-      typeof parsed.saltHex !== 'string' ||
-      typeof parsed.passwordHashHex !== 'string' ||
-      typeof parsed.iterations !== 'number' ||
-      parsed.iterations < 50_000 ||
-      !USERNAME_REGEX.test(parsed.username) ||
-      !hexToBytes(parsed.saltHex) ||
-      parsed.passwordHashHex.length !== 64
-    ) {
-      return null;
-    }
-    return {
-      version: 1,
-      userId: parsed.userId,
-      orgId: parsed.orgId,
-      branchId: parsed.branchId,
-      username: parsed.username,
-      fullName: parsed.fullName,
-      saltHex: parsed.saltHex,
-      passwordHashHex: parsed.passwordHashHex,
-      iterations: parsed.iterations,
-      createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-    };
-  } catch {
+function normalizeStoredAdmin(raw: unknown): StoredAdminAccount | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as Partial<StoredAdminAccount> & { version?: number };
+  if (
+    typeof p.username !== 'string' ||
+    !USERNAME_REGEX.test(p.username) ||
+    typeof p.saltHex !== 'string' ||
+    !hexToBytes(p.saltHex) ||
+    typeof p.passwordHashHex !== 'string' ||
+    p.passwordHashHex.length !== 64 ||
+    typeof p.iterations !== 'number' ||
+    p.iterations < 50_000
+  ) {
     return null;
   }
+  const id = typeof p.id === 'string' && p.id ? p.id : p.userId || 'sys-admin-primary';
+  const displayName =
+    typeof p.displayName === 'string' && p.displayName.trim()
+      ? p.displayName.trim()
+      : typeof p.fullName === 'string' && p.fullName.trim()
+        ? p.fullName.trim()
+        : 'System Administrator';
+  return {
+    version: 2,
+    id,
+    userId: id,
+    orgId: typeof p.orgId === 'string' && p.orgId ? p.orgId : 'org-nile',
+    branchId: typeof p.branchId === 'string' && p.branchId ? p.branchId : 'br-krt-01',
+    username: p.username.toLowerCase(),
+    displayName,
+    fullName: displayName,
+    saltHex: p.saltHex,
+    passwordHashHex: p.passwordHashHex,
+    iterations: p.iterations,
+    isPrimary: typeof p.isPrimary === 'boolean' ? p.isPrimary : true,
+    isActive: typeof p.isActive === 'boolean' ? p.isActive : true,
+    mustChangePassword: typeof p.mustChangePassword === 'boolean' ? p.mustChangePassword : false,
+    createdAt: typeof p.createdAt === 'string' ? p.createdAt : new Date().toISOString(),
+    updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+    lastLoginAt: typeof p.lastLoginAt === 'string' ? p.lastLoginAt : null,
+  };
+}
+
+export function loadAllSystemAdmins(): StoredAdminAccount[] {
+  try {
+    const rawV2 = localStorage.getItem(SYSTEM_ADMINS_STORAGE_KEY);
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2);
+      if (Array.isArray(parsed)) {
+        const list = parsed.map(normalizeStoredAdmin).filter((x): x is StoredAdminAccount => Boolean(x));
+        if (list.length > 0) return list;
+      }
+    }
+    // Non-destructive automatic migration from v1 single-admin key
+    const rawV1 = localStorage.getItem(ADMIN_AUTH_STORAGE_KEY);
+    if (rawV1) {
+      const migrated = normalizeStoredAdmin(JSON.parse(rawV1));
+      if (migrated) {
+        migrated.isPrimary = true;
+        saveAllSystemAdmins([migrated]);
+        return [migrated];
+      }
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveAllSystemAdmins(admins: StoredAdminAccount[]): void {
+  try {
+    localStorage.setItem(SYSTEM_ADMINS_STORAGE_KEY, JSON.stringify(admins));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadStoredAdminAccount(): StoredAdminAccount | null {
+  const all = loadAllSystemAdmins();
+  return all.find((a) => a.isPrimary) ?? all[0] ?? null;
 }
 
 export function isAdminInitialized(): boolean {
-  return loadStoredAdminAccount() !== null;
+  return loadAllSystemAdmins().length > 0;
 }
 
-export async function createInitialAdminAccount(input: {
-  userId: string;
+/**
+ * Automatically initializes the primary System Administrator account on first install:
+ * - Default username: "admin"
+ * - Unique CSPRNG temporary password returned ONLY ONCE to the setup operator
+ * - mustChangePassword = true (forced password rotation on first login)
+ */
+export async function provisionDefaultSystemAdmin(defaults: {
   orgId: string;
   branchId: string;
-  username: string;
-  fullName: string;
-  password: string;
-}): Promise<{ ok: true; account: StoredAdminAccount } | { ok: false; errorAr: string; errorEn: string }> {
-  const existing = loadStoredAdminAccount();
-  if (existing) {
+}): Promise<
+  | { ok: true; account: StoredAdminAccount; temporaryPassword: string }
+  | { ok: false; errorAr: string; errorEn: string }
+> {
+  const existing = loadAllSystemAdmins();
+  if (existing.length > 0) {
     return {
       ok: false,
-      errorAr: 'تم إنشاء حساب مدير النظام مسبقاً. استخدم شاشة تسجيل الدخول.',
-      errorEn: 'System administrator account is already configured. Please sign in.',
+      errorAr: 'تمت تهيئة حساب مدير النظام مسبقاً.',
+      errorEn: 'System administrator account is already initialized.',
     };
   }
-
-  const uRes = validateAdminUsername(input.username);
-  if (!uRes.ok) return uRes;
-
-  const fullName = input.fullName.trim();
-  if (fullName.length < 2) {
-    return {
-      ok: false,
-      errorAr: 'يرجى إدخال الاسم الكامل لمدير النظام.',
-      errorEn: 'Please enter the administrator full name.',
-    };
-  }
-
-  const pRes = validateAdminPassword(input.password);
-  if (!pRes.ok) return pRes;
-
+  const temporaryPassword = generateTemporaryPassword(14);
   try {
-    const salt = new Uint8Array(SALT_BYTES);
-    crypto.getRandomValues(salt);
-    const passwordHashHex = await derivePbkdf2Hex(input.password, salt, PBKDF2_ITERATIONS);
+    const { passwordHashHex, saltHex, iterations } = await hashPasswordWithRandomSalt(temporaryPassword);
     const now = new Date().toISOString();
     const account: StoredAdminAccount = {
-      version: 1,
-      userId: input.userId,
-      orgId: input.orgId,
-      branchId: input.branchId,
-      username: uRes.username,
-      fullName: fullName.slice(0, 80),
-      saltHex: bytesToHex(salt),
+      version: 2,
+      id: 'sys-admin-primary',
+      userId: 'sys-admin-primary',
+      orgId: defaults.orgId,
+      branchId: defaults.branchId,
+      username: 'admin',
+      displayName: 'مدير النظام / System Administrator',
+      fullName: 'مدير النظام / System Administrator',
+      saltHex,
       passwordHashHex,
-      iterations: PBKDF2_ITERATIONS,
+      iterations,
+      isPrimary: true,
+      isActive: true,
+      mustChangePassword: true,
       createdAt: now,
       updatedAt: now,
+      lastLoginAt: null,
     };
-    localStorage.setItem(ADMIN_AUTH_STORAGE_KEY, JSON.stringify(account));
-    return { ok: true, account };
+    saveAllSystemAdmins([account]);
+    return { ok: true, account, temporaryPassword };
   } catch {
     return {
       ok: false,
-      errorAr: 'تعذّر تشفير كلمة المرور بأمان في بيئة التشغيل الحالية.',
-      errorEn: 'Unable to securely hash password in the current runtime.',
+      errorAr: 'تعذّر توليد وتشفير كلمة المرور المؤقتة بأمان.',
+      errorEn: 'Unable to securely generate and hash the temporary password.',
     };
   }
 }
@@ -222,19 +334,221 @@ export async function verifyAdminCredentials(
   username: string,
   password: string,
 ): Promise<{ ok: true; account: StoredAdminAccount } | { ok: false }> {
-  const account = loadStoredAdminAccount();
-  if (!account) return { ok: false };
   const normalized = username.trim().toLowerCase();
-  if (normalized !== account.username) return { ok: false };
-  const salt = hexToBytes(account.saltHex);
-  if (!salt) return { ok: false };
-  try {
-    const derived = await derivePbkdf2Hex(password, salt, account.iterations);
-    if (!constantTimeEqual(derived, account.passwordHashHex)) {
-      return { ok: false };
-    }
-    return { ok: true, account };
-  } catch {
-    return { ok: false };
+  const admins = loadAllSystemAdmins();
+  const account = admins.find((a) => a.username === normalized && a.isActive);
+  if (!account) return { ok: false };
+  const valid = await verifyPasswordPbkdf2(
+    password,
+    account.saltHex,
+    account.passwordHashHex,
+    account.iterations,
+  );
+  if (!valid) return { ok: false };
+
+  // Record last login timestamp
+  const updated: StoredAdminAccount = {
+    ...account,
+    lastLoginAt: new Date().toISOString(),
+  };
+  saveAllSystemAdmins(admins.map((a) => (a.id === account.id ? updated : a)));
+  return { ok: true, account: updated };
+}
+
+export async function updateSystemAdminAccount(input: {
+  adminId: string;
+  currentPassword?: string;
+  newUsername?: string;
+  newDisplayName?: string;
+  newPassword?: string;
+  requireCurrentPassword?: boolean;
+}): Promise<
+  | { ok: true; account: StoredAdminAccount }
+  | { ok: false; errorAr: string; errorEn: string }
+> {
+  const admins = loadAllSystemAdmins();
+  const target = admins.find((a) => a.id === input.adminId);
+  if (!target) {
+    return {
+      ok: false,
+      errorAr: 'حساب مدير النظام غير موجود.',
+      errorEn: 'System administrator account not found.',
+    };
   }
+
+  if (input.requireCurrentPassword !== false && input.newPassword) {
+    const okCurr =
+      typeof input.currentPassword === 'string' &&
+      (await verifyPasswordPbkdf2(
+        input.currentPassword,
+        target.saltHex,
+        target.passwordHashHex,
+        target.iterations,
+      ));
+    if (!okCurr) {
+      return {
+        ok: false,
+        errorAr: 'كلمة المرور الحالية غير صحيحة.',
+        errorEn: 'Current password is incorrect.',
+      };
+    }
+  }
+
+  let nextUsername = target.username;
+  if (input.newUsername !== undefined && input.newUsername.trim() !== '') {
+    const uRes = validateAdminUsername(input.newUsername);
+    if (!uRes.ok) return uRes;
+    if (admins.some((a) => a.id !== target.id && a.username === uRes.username)) {
+      return {
+        ok: false,
+        errorAr: 'اسم المستخدم هذا مستخدم بالفعل لحساب مدير آخر.',
+        errorEn: 'This username is already used by another administrator.',
+      };
+    }
+    nextUsername = uRes.username;
+  }
+
+  let nextDisplayName = target.displayName;
+  if (input.newDisplayName !== undefined && input.newDisplayName.trim() !== '') {
+    if (input.newDisplayName.trim().length < 2) {
+      return {
+        ok: false,
+        errorAr: 'الاسم الظاهر يجب أن لا يقل عن حرفين.',
+        errorEn: 'Display name must be at least 2 characters.',
+      };
+    }
+    nextDisplayName = input.newDisplayName.trim().slice(0, 80);
+  }
+
+  let nextSaltHex = target.saltHex;
+  let nextHashHex = target.passwordHashHex;
+  let nextIterations = target.iterations;
+  let nextMustChange = target.mustChangePassword;
+
+  if (input.newPassword !== undefined && input.newPassword !== '') {
+    const pRes = validateAdminPassword(input.newPassword);
+    if (!pRes.ok) return pRes;
+    const isSame = await verifyPasswordPbkdf2(
+      input.newPassword,
+      target.saltHex,
+      target.passwordHashHex,
+      target.iterations,
+    );
+    if (isSame) {
+      return {
+        ok: false,
+        errorAr: 'يجب اختيار كلمة مرور جديدة مختلفة عن كلمة المرور المؤقتة أو الحالية.',
+        errorEn: 'New password must differ from the current/temporary password.',
+      };
+    }
+    const hashed = await hashPasswordWithRandomSalt(input.newPassword);
+    nextSaltHex = hashed.saltHex;
+    nextHashHex = hashed.passwordHashHex;
+    nextIterations = hashed.iterations;
+    nextMustChange = false;
+  }
+
+  const updated: StoredAdminAccount = {
+    ...target,
+    username: nextUsername,
+    displayName: nextDisplayName,
+    fullName: nextDisplayName,
+    saltHex: nextSaltHex,
+    passwordHashHex: nextHashHex,
+    iterations: nextIterations,
+    mustChangePassword: nextMustChange,
+    updatedAt: new Date().toISOString(),
+  };
+
+  saveAllSystemAdmins(admins.map((a) => (a.id === target.id ? updated : a)));
+  return { ok: true, account: updated };
+}
+
+export async function createSecondarySystemAdmin(input: {
+  orgId: string;
+  branchId: string;
+  username: string;
+  displayName: string;
+  password: string;
+}): Promise<
+  | { ok: true; account: StoredAdminAccount }
+  | { ok: false; errorAr: string; errorEn: string }
+> {
+  const uRes = validateAdminUsername(input.username);
+  if (!uRes.ok) return uRes;
+  const pRes = validateAdminPassword(input.password);
+  if (!pRes.ok) return pRes;
+  const displayName = input.displayName.trim();
+  if (displayName.length < 2) {
+    return {
+      ok: false,
+      errorAr: 'أدخل اسم مدير النظام الجديد.',
+      errorEn: 'Enter the new administrator display name.',
+    };
+  }
+  const admins = loadAllSystemAdmins();
+  if (admins.some((a) => a.username === uRes.username)) {
+    return {
+      ok: false,
+      errorAr: 'اسم المستخدم هذا مستخدم بالفعل.',
+      errorEn: 'Username already exists.',
+    };
+  }
+  const hashed = await hashPasswordWithRandomSalt(input.password);
+  const now = new Date().toISOString();
+  const id = `sys-admin-${Date.now().toString(36)}`;
+  const account: StoredAdminAccount = {
+    version: 2,
+    id,
+    userId: id,
+    orgId: input.orgId,
+    branchId: input.branchId,
+    username: uRes.username,
+    displayName: displayName.slice(0, 80),
+    fullName: displayName.slice(0, 80),
+    saltHex: hashed.saltHex,
+    passwordHashHex: hashed.passwordHashHex,
+    iterations: hashed.iterations,
+    isPrimary: false,
+    isActive: true,
+    mustChangePassword: true,
+    createdAt: now,
+    updatedAt: now,
+    lastLoginAt: null,
+  };
+  saveAllSystemAdmins([...admins, account]);
+  return { ok: true, account };
+}
+
+export function setSystemAdminActive(
+  adminId: string,
+  isActive: boolean,
+): { ok: true; admins: StoredAdminAccount[] } | { ok: false; errorAr: string; errorEn: string } {
+  const admins = loadAllSystemAdmins();
+  const target = admins.find((a) => a.id === adminId);
+  if (!target) {
+    return { ok: false, errorAr: 'الحساب غير موجود.', errorEn: 'Admin account not found.' };
+  }
+  if (!isActive) {
+    if (target.isPrimary) {
+      return {
+        ok: false,
+        errorAr: 'لا يمكن تعطيل حساب مدير النظام الأساسي.',
+        errorEn: 'The primary System Administrator account cannot be deactivated.',
+      };
+    }
+    const activeCount = admins.filter((a) => a.isActive && a.id !== target.id).length;
+    if (activeCount === 0) {
+      return {
+        ok: false,
+        errorAr: 'لا يمكن تعطيل آخر مدير نظام نشط.',
+        errorEn: 'Cannot deactivate the last active System Administrator.',
+      };
+    }
+  }
+  const next = admins.map((a) =>
+    a.id === adminId ? { ...a, isActive, updatedAt: new Date().toISOString() } : a,
+  );
+  saveAllSystemAdmins(next);
+  return { ok: true, admins: next };
 }

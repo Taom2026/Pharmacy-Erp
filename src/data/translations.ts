@@ -178,7 +178,7 @@ export interface Translations {
 
 export const translations: Record<Language, Translations> = {
   ar: {
-    appName: 'Pharmacy Chain ERP',
+    appName: 'TOM Pharmacy ERP',
     appSubtitle: 'نظام إدارة سلسلة الصيدليات',
     phaseTag: 'المرحلة 0 · بانتظار الاعتماد',
     windowControls: {
@@ -510,7 +510,7 @@ export const translations: Record<Language, Translations> = {
     },
   },
   en: {
-    appName: 'Pharmacy Chain ERP',
+    appName: 'TOM Pharmacy ERP',
     appSubtitle: 'Windows Desktop First',
     phaseTag: 'Phase 0 · Awaiting Approval',
     windowControls: {
@@ -553,7 +553,7 @@ export const translations: Record<Language, Translations> = {
       overview: {
         label: 'Overview',
         title: 'Executive Architecture Summary',
-        subtitle: 'Consolidated decisions for the Windows Desktop-first Pharmacy Chain ERP prior to Phase 1 approval.',
+        subtitle: 'Consolidated decisions for the Windows Desktop-first TOM Pharmacy ERP prior to Phase 1 approval.',
       },
       inspection: {
         label: 'Repository Inspection',

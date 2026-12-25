@@ -1,7 +1,9 @@
 import { useState } from 'react';
-import { Activity, Download, HardDrive, Keyboard, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload } from 'lucide-react';
+import { Activity, Download, GitBranch, HardDrive, Keyboard, Lock, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload, Users } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
 import { CloudUpdatesCard } from './CloudUpdatesCard';
+import { UserManagementPanel } from './UserManagementPanel';
+import { StoredAdminAccount } from '../../store/adminAuthStore';
 import { PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../../store/brandingStore';
 import {
   formatMoneyMinor,
@@ -13,14 +15,17 @@ import {
 } from '../../bridge/desktopBridge';
 import {
   computeAccountBalanceMinor,
+  isMultiBranchEnabled,
   resetErpState,
   restoreErpStateFromJson,
   runOutboxSync,
   runSystemIntegrityAudit,
+  setMultiBranchMode,
   SystemIntegrityReport,
   verifyAuditChain,
 } from '../../store/erpStore';
-import { ErpState, Language, Theme } from '../../types/erp';
+import { canAccessAuditLog } from '../../store/permissions';
+import { ErpState, Language, PermissionId, Theme } from '../../types/erp';
 
 interface ReportsProps {
   state: ErpState;
@@ -741,6 +746,11 @@ interface SettingsProps {
   theme: Theme;
   isOnline: boolean;
   orgId: string;
+  branchId: string;
+  actor: string;
+  currentUserId: string;
+  isSystemAdmin: boolean;
+  permissions: Set<PermissionId>;
   branding?: PharmacyBranding;
   onOpenBranding?: () => void;
   onUpdateFound?: (version: string | null) => void;
@@ -748,6 +758,7 @@ interface SettingsProps {
   onToggleTheme: () => void;
   onToggleOnline: () => void;
   onUpdateState: (next: ErpState) => void;
+  onCurrentAdminUpdated?: (account: StoredAdminAccount) => void;
   onOpenDocs: () => void;
 }
 
@@ -757,6 +768,11 @@ export function SettingsView({
   theme,
   isOnline,
   orgId,
+  branchId,
+  actor,
+  currentUserId,
+  isSystemAdmin,
+  permissions,
   branding,
   onOpenBranding,
   onUpdateFound,
@@ -764,9 +780,18 @@ export function SettingsView({
   onToggleTheme,
   onToggleOnline,
   onUpdateState,
+  onCurrentAdminUpdated,
   onOpenDocs,
 }: SettingsProps) {
   const isAr = language === 'ar';
+  const multiBranch = isMultiBranchEnabled(state);
+  const canToggleModules = isSystemAdmin || permissions.has('settings.modules');
+  const canManageUsers = isSystemAdmin || permissions.has('settings.users') || permissions.has('settings.roles');
+  const canViewAudit = canAccessAuditLog(permissions, isSystemAdmin);
+
+  const [section, setSection] = useState<'general' | 'users' | 'security'>('general');
+  const [branchModeBusy, setBranchModeBusy] = useState(false);
+  const [branchModeMsg, setBranchModeMsg] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [restoreFeedback, setRestoreFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [diagReport, setDiagReport] = useState<SystemIntegrityReport | null>(null);
@@ -774,6 +799,27 @@ export function SettingsView({
   const [printers, setPrinters] = useState<string[] | null>(null);
   const outbox = state.outbox.filter((e) => e.orgId === orgId);
   const pendingCount = outbox.filter((e) => e.status === 'pending' || e.status === 'retry_wait').length;
+
+  const handleToggleBranchMode = async (enabled: boolean) => {
+    if (!canToggleModules || branchModeBusy) return;
+    setBranchModeBusy(true);
+    setBranchModeMsg(null);
+    try {
+      const next = await setMultiBranchMode(state, { orgId, branchId, actor, enabled });
+      onUpdateState(next);
+      setBranchModeMsg(
+        enabled
+          ? (isAr
+              ? 'تم تفعيل وضع الفروع المتعددة. جميع السجلات الحالية محفوظة كما هي.'
+              : 'Multi-Branch Mode activated. All existing records and branch links are preserved.')
+          : (isAr
+              ? 'تم التبديل إلى وضع الصيدلية الواحدة. ستعمل العمليات تلقائياً عبر الموقع الافتراضي مع الحفاظ على كل البيانات.'
+              : 'Switched to Single Pharmacy Mode. Workflows use the default location internally with all data preserved.'),
+      );
+    } finally {
+      setBranchModeBusy(false);
+    }
+  };
 
   const handleBackup = () => {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
@@ -815,7 +861,181 @@ export function SettingsView({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
+      {/* Settings Section Tabs */}
+      <div className="inline-flex flex-wrap rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-1 gap-1">
+        <button
+          type="button"
+          onClick={() => setSection('general')}
+          className={`h-9 px-3.5 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            section === 'general'
+              ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <GitBranch className="w-3.5 h-3.5" />
+          <span>{isAr ? 'الإعدادات العامة والوحدات' : 'General & Features'}</span>
+        </button>
+        {canManageUsers && (
+          <button
+            type="button"
+            onClick={() => setSection('users')}
+            className={`h-9 px-3.5 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              section === 'users'
+                ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span>{isAr ? 'المستخدمون والصلاحيات' : 'Users & Permissions'}</span>
+          </button>
+        )}
+        {(canViewAudit || isSystemAdmin) && (
+          <button
+            type="button"
+            onClick={() => setSection('security')}
+            className={`h-9 px-3.5 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              section === 'security'
+                ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            <span>{isAr ? 'الأمان وسجل التدقيق' : 'Security & Audit Log'}</span>
+          </button>
+        )}
+      </div>
+
+      {/* USERS & PERMISSIONS TAB */}
+      {section === 'users' && canManageUsers && (
+        <UserManagementPanel
+          state={state}
+          language={language}
+          orgId={orgId}
+          activeBranchId={branchId}
+          actor={actor}
+          currentUserId={currentUserId}
+          isSystemAdmin={isSystemAdmin}
+          callerPermissions={permissions}
+          onUpdateState={onUpdateState}
+          onCurrentAdminUpdated={onCurrentAdminUpdated}
+        />
+      )}
+
+      {/* SECURITY & AUDIT LOG TAB */}
+      {section === 'security' && (canViewAudit || isSystemAdmin) && (
+        <div className="space-y-4">
+          <section className="surface-panel rounded-lg p-5 space-y-3">
+            <div className="flex items-center gap-2 text-sm font-bold">
+              <Lock className="w-4 h-4 text-[var(--accent)]" />
+              <span>{isAr ? 'سياسات الأمان وحماية الحسابات' : 'Security & Access Safeguards'}</span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3 space-y-1">
+                <div className="font-semibold text-[var(--text-primary)]">
+                  {isAr ? 'تشفير كلمات المرور' : 'Password Protection'}
+                </div>
+                <div className="text-[var(--text-secondary)]">
+                  {isAr
+                    ? 'PBKDF2-SHA256 مع ملح عشوائي لكل حساب وفرض تغيير كلمة المرور المؤقتة.'
+                    : 'PBKDF2-SHA256 with unique random salt per account and forced first-login password change.'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3 space-y-1">
+                <div className="font-semibold text-[var(--text-primary)]">
+                  {isAr ? 'الحماية من محاولات التخمين' : 'Login Lockout'}
+                </div>
+                <div className="text-[var(--text-secondary)]">
+                  {isAr
+                    ? 'قفل مؤقت لمدة 30 ثانية بعد 5 محاولات دخول فاشلة متتالية.'
+                    : 'Automatic 30-second lockout after 5 consecutive failed sign-in attempts.'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3 space-y-1">
+                <div className="font-semibold text-[var(--text-primary)]">
+                  {isAr ? 'حماية سجل التدقيق' : 'Immutable Audit Trail'}
+                </div>
+                <div className="text-[var(--text-secondary)]">
+                  {isAr
+                    ? 'سلسلة تجزئة مترابطة تكشف أي تعديل أو حذف؛ محمي بصلاحية مستقلة.'
+                    : 'Hash-chained audit trail protected by a dedicated permission inside Settings → Security.'}
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {canViewAudit ? (
+            <AuditLogsView state={state} language={language} orgId={orgId} />
+          ) : (
+            <div className="surface-panel rounded-lg p-6 text-xs text-[var(--text-muted)]">
+              {isAr
+                ? 'لا تملك صلاحية عرض سجل التدقيق الأمني.'
+                : 'You do not have permission to view the Security Audit Log.'}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* GENERAL & FEATURES TAB */}
+      {section === 'general' && (
+      <div className="space-y-6">
+      {/* Operating Mode: Single Pharmacy vs Multi-Branch */}
+      <section className="surface-panel rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1 max-w-2xl">
+            <h2 className="text-base font-semibold flex items-center gap-2">
+              <GitBranch className="w-4 h-4 text-[var(--accent)]" />
+              <span>{isAr ? 'وضع التشغيل: إدارة الفروع (اختياري)' : 'Operating Mode: Branch Management (Optional)'}</span>
+            </h2>
+            <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+              {multiBranch
+                ? (isAr
+                    ? 'وضع الفروع المتعددة مفعّل حالياً: يظهر اختيار الفرع في الشريط العلوي وقسم الفروع في القائمة الجانبية.'
+                    : 'Multi-Branch Mode is active: branch selector appears in the header and branch management is shown in navigation.')
+                : (isAr
+                    ? 'وضع الصيدلية الواحدة مفعّل (الافتراضي): يتم إخفاء اختيار الفروع وتُربط جميع العمليات تلقائياً بالموقع الافتراضي دون أي خطوات إضافية.'
+                    : 'Single Pharmacy Mode is active (default): branch selectors and menus are hidden, and transactions use the default location internally.')}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={!canToggleModules || branchModeBusy}
+              onClick={() => handleToggleBranchMode(false)}
+              className={`h-9 px-3.5 rounded-md border text-xs font-semibold cursor-pointer transition-colors disabled:opacity-50 ${
+                !multiBranch
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {isAr ? 'صيدلية واحدة' : 'Single Pharmacy'}
+            </button>
+            <button
+              type="button"
+              disabled={!canToggleModules || branchModeBusy}
+              onClick={() => handleToggleBranchMode(true)}
+              className={`h-9 px-3.5 rounded-md border text-xs font-semibold cursor-pointer transition-colors disabled:opacity-50 ${
+                multiBranch
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {isAr ? 'فروع متعددة' : 'Multi-Branch'}
+            </button>
+          </div>
+        </div>
+        {!canToggleModules && (
+          <div className="text-[11px] text-[var(--text-muted)]">
+            {isAr ? 'يتطلب تغيير وضع التشغيل صلاحية مدير النظام.' : 'Changing operating mode requires administrator permission.'}
+          </div>
+        )}
+        {branchModeMsg && (
+          <div className="text-xs font-medium text-[#16A34A] dark:text-[#4ADE80]">
+            {branchModeMsg}
+          </div>
+        )}
+      </section>
+
       {/* Sync Center */}
       <section className="surface-panel rounded-lg p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1098,6 +1318,8 @@ export function SettingsView({
           </div>
         </section>
       </div>
+      </div>
+      )}
 
       {confirmReset && (
         <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true">

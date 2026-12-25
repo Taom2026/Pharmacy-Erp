@@ -1,6 +1,6 @@
 ---
 name: Bug Report
-about: Report a reproducible defect in Pharmacy Chain ERP
+about: Report a reproducible defect in TOM Pharmacy ERP
 labels: bug
 ---
 

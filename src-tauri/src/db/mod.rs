@@ -7,6 +7,7 @@ use thiserror::Error;
 
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_initial_core.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_returns_transfers_shifts.sql");
+const MIGRATION_0003: &str = include_str!("../../migrations/0003_optional_branches_and_rbac.sql");
 
 #[derive(Error, Debug)]
 pub enum DbError {
@@ -80,6 +81,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DbError> {
     let migrations: &[(i64, &str, &str)] = &[
         (1, "0001_initial_core", MIGRATION_0001),
         (2, "0002_returns_transfers_shifts", MIGRATION_0002),
+        (3, "0003_optional_branches_and_rbac", MIGRATION_0003),
     ];
 
     for (version, name, sql) in migrations {

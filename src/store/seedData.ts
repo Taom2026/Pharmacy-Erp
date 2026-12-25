@@ -1,12 +1,18 @@
 import { ErpState } from '../types/erp';
 
-export const ERP_SCHEMA_VERSION = 1;
+export const ERP_SCHEMA_VERSION = 2;
 
 export function createInitialErpState(): ErpState {
   const now = '2026-12-24T08:00:00.000Z';
 
   return {
     schemaVersion: ERP_SCHEMA_VERSION,
+    features: {
+      multiBranchEnabled: false,
+      defaultLocationId: 'br-krt-01',
+      updatedAt: now,
+      updatedBy: 'system-init',
+    },
     organizations: [
       {
         id: 'org-nile',

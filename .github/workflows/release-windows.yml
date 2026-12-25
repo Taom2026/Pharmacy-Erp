@@ -40,7 +40,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: v__VERSION__
-          releaseName: "Pharmacy Chain ERP v__VERSION__"
-          releaseBody: "Windows 10/11 (64-bit) desktop installers (.exe / .msi) for Pharmacy Chain ERP."
+          releaseName: "TOM Pharmacy ERP v__VERSION__"
+          releaseBody: "Windows 10/11 (64-bit) desktop installers (.exe / .msi) for TOM Pharmacy ERP."
           releaseDraft: false
           prerelease: false

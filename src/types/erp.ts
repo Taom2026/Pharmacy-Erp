@@ -106,16 +106,91 @@ export interface Branch {
   isActive: boolean;
 }
 
+export type PermissionId =
+  | 'dashboard.view'
+  | 'products.view'
+  | 'products.add'
+  | 'products.edit'
+  | 'products.delete'
+  | 'products.view_cost'
+  | 'products.edit_price'
+  | 'inventory.view'
+  | 'inventory.add'
+  | 'inventory.adjust'
+  | 'inventory.transfer'
+  | 'inventory.view_valuation'
+  | 'purchases.view'
+  | 'purchases.create'
+  | 'purchases.approve'
+  | 'purchases.edit'
+  | 'purchases.cancel'
+  | 'sales.pos_access'
+  | 'sales.create'
+  | 'sales.discount'
+  | 'sales.cancel'
+  | 'sales.return'
+  | 'sales.view_reports'
+  | 'customers.view'
+  | 'customers.create'
+  | 'customers.edit'
+  | 'suppliers.view'
+  | 'suppliers.create'
+  | 'suppliers.edit'
+  | 'prescriptions.view'
+  | 'prescriptions.dispense'
+  | 'accounting.view'
+  | 'accounting.create_journal'
+  | 'accounting.edit_journal'
+  | 'accounting.view_statements'
+  | 'cashboxes.view'
+  | 'cashboxes.transact'
+  | 'cashboxes.settle'
+  | 'banks.view'
+  | 'banks.transact'
+  | 'banks.settle'
+  | 'employees.view'
+  | 'employees.manage'
+  | 'reports.view'
+  | 'reports.export'
+  | 'reports.view_financial'
+  | 'branches.manage'
+  | 'settings.manage'
+  | 'settings.users'
+  | 'settings.roles'
+  | 'settings.modules'
+  | 'security.audit_log';
+
+export interface SystemFeatures {
+  /** When false (default), the ERP operates in Single Pharmacy Mode with branch selectors hidden. */
+  multiBranchEnabled: boolean;
+  /** Default internal location ID assigned to transactions in Single Pharmacy Mode. */
+  defaultLocationId: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export interface Employee {
   id: string;
   orgId: string;
   branchId: string;
   username: string;
   fullName: string;
+  jobTitle?: string;
   roleId: RoleId;
   phone: string;
   isActive: boolean;
-  pinHash?: string; // Salted SHA-256 hash; demo default when unset is verified via hashPin('1234', orgId, username)
+  /** Legacy SHA-256 hash retained only for backward compatibility with existing records. */
+  pinHash?: string;
+  /** Strong PBKDF2-SHA256 password hash + per-user random salt. */
+  passwordHashHex?: string;
+  saltHex?: string;
+  passwordIterations?: number;
+  mustChangePassword?: boolean;
+  /** When set, overrides role default permissions (explicit allow/deny list). */
+  customPermissions?: PermissionId[];
+  /** Optional assigned branch/location restriction when Multi-Branch Mode is active. */
+  assignedLocationId?: string | null;
+  lastLoginAt?: string | null;
 }
 
 export interface Product {
@@ -395,6 +470,7 @@ export interface PaymentVoucher {
 
 export interface ErpState {
   schemaVersion: number;
+  features?: SystemFeatures;
   organizations: Organization[];
   branches: Branch[];
   employees: Employee[];
