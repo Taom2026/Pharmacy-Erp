@@ -27,6 +27,50 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Verify GitHub Pages is enabled
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          RESPONSE_FILE=$(mktemp)
+          STATUS=$(curl -sS -o "$RESPONSE_FILE" -w "%{http_code}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/pages" || echo "000")
+
+          if [ "$STATUS" = "404" ]; then
+            echo "::error::GitHub Pages is not enabled for ${REPO}. Open https://github.com/${REPO}/settings/pages and set Source to 'GitHub Actions' (free plans require a public repository)."
+            {
+              echo "### GitHub Pages is not enabled yet"
+              echo ""
+              echo "1. Open **Settings → Pages**: https://github.com/${REPO}/settings/pages"
+              echo "2. Under **Build and deployment → Source**, choose **GitHub Actions**."
+              echo "3. Note: On a free GitHub plan, the repository must be **Public** to enable Pages."
+              echo "4. Re-run this workflow from the **Actions** tab."
+            } >> "$GITHUB_STEP_SUMMARY"
+            rm -f "$RESPONSE_FILE"
+            exit 1
+          fi
+
+          if [ "$STATUS" = "200" ]; then
+            BUILD_TYPE=$(node -e "const fs = require('fs'); const data = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); console.log(data.build_type || '');" "$RESPONSE_FILE")
+            if [ "$BUILD_TYPE" != "workflow" ]; then
+              echo "::error::GitHub Pages source is '${BUILD_TYPE:-unknown}' instead of 'workflow'. Open https://github.com/${REPO}/settings/pages and change Source to 'GitHub Actions'."
+              {
+                echo "### Switch GitHub Pages source to GitHub Actions"
+                echo ""
+                echo "Current Pages build type: \`${BUILD_TYPE:-unknown}\`."
+                echo "Open https://github.com/${REPO}/settings/pages and set **Source** to **GitHub Actions**, then re-run this workflow."
+              } >> "$GITHUB_STEP_SUMMARY"
+              rm -f "$RESPONSE_FILE"
+              exit 1
+            fi
+          fi
+
+          rm -f "$RESPONSE_FILE"
+
       - name: Setup GitHub Pages
         id: pages
         uses: actions/configure-pages@v5
