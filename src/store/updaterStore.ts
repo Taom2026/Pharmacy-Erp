@@ -369,7 +369,14 @@ export async function fetchLatestDownloadCatalog(
   }
 
   const targetUrl = new URL(urlCheck.url.toString());
-  if (!targetUrl.hostname.toLowerCase().includes('api.github.com')) {
+  const isGithubLatestEndpoint =
+    targetUrl.hostname.toLowerCase() === 'api.github.com' &&
+    /\/releases\/latest\/?$/i.test(targetUrl.pathname);
+
+  if (isGithubLatestEndpoint && channel === 'beta') {
+    targetUrl.pathname = targetUrl.pathname.replace(/\/releases\/latest\/?$/i, '/releases');
+    targetUrl.searchParams.set('per_page', '10');
+  } else if (!targetUrl.hostname.toLowerCase().includes('api.github.com')) {
     targetUrl.searchParams.set('channel', channel);
   }
 
@@ -395,8 +402,36 @@ export async function fetchLatestDownloadCatalog(
       };
     }
 
-    const data = (await response.json()) as Record<string, unknown>;
+    const rawJson = (await response.json()) as unknown;
     const manifestHost = urlCheck.url.hostname;
+
+    let data: Record<string, unknown> | null = null;
+    if (Array.isArray(rawJson)) {
+      const candidate = rawJson.find((item) => {
+        if (!item || typeof item !== 'object') return false;
+        const rec = item as Record<string, unknown>;
+        if (rec.draft === true) return false;
+        if (typeof rec.tag_name !== 'string') return false;
+        const assets = Array.isArray(rec.assets) ? rec.assets : [];
+        return assets.some((a) => {
+          const name =
+            a && typeof a === 'object' && typeof (a as { name?: unknown }).name === 'string'
+              ? (a as { name: string }).name.toLowerCase()
+              : '';
+          return name.endsWith('.exe') || name.endsWith('.msi');
+        });
+      });
+      if (!candidate) {
+        return { status: 'no_release' };
+      }
+      data = candidate as Record<string, unknown>;
+    } else if (rawJson && typeof rawJson === 'object') {
+      data = rawJson as Record<string, unknown>;
+    }
+
+    if (!data) {
+      return { status: 'no_release' };
+    }
 
     // Tauri v2 manifest format
     if (typeof data.version === 'string' && data.platforms && typeof data.platforms === 'object') {

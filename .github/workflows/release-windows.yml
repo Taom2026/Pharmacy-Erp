@@ -41,5 +41,6 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Pharmacy Chain ERP v__VERSION__"
-          releaseDraft: true
+          releaseBody: "Windows 10/11 (64-bit) desktop installers (.exe / .msi) for Pharmacy Chain ERP."
+          releaseDraft: false
           prerelease: false

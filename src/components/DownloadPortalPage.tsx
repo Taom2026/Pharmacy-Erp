@@ -74,8 +74,8 @@ export function DownloadPortalPage({
       setDownloadNotice({
         ok: false,
         text: isAr
-          ? 'حزمة التثبيت هذه غير متاحة بعد على خادم التحميل. أعد الفحص بعد نشر الإصدار أو جرّب النسخة التجريبية.'
-          : 'This installer package is not published on the download server yet. Retry after publishing or launch the web terminal.',
+          ? 'حزمة التثبيت هذه غير منشورة بعد على خادم التحميل. فور نشر الإصدار سيصبح زر التنزيل متاحاً تلقائياً.'
+          : 'This installer package has not been published to the download server yet. Once published, this button unlocks automatically.',
       });
       return;
     }
@@ -218,25 +218,48 @@ export function DownloadPortalPage({
               {/* Primary Direct Download Action */}
               <div className="space-y-3 pt-1">
                 <div className="flex flex-wrap items-center gap-3">
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleDownloadAsset(primaryAsset)}
-                    className="h-12 px-6 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-65 text-white dark:text-[#0B1117] text-sm font-semibold inline-flex items-center gap-2.5 cursor-pointer whitespace-nowrap transition-colors"
-                  >
-                    <Download className="w-4 h-4 shrink-0" />
-                    <span>
-                      {loading
-                        ? isAr ? 'جاري تجهيز رابط التحميل...' : 'Checking installer...'
-                        : primaryAsset
-                          ? isAr
-                            ? `تحميل مباشر لـ Windows (.${primaryAsset.format})`
-                            : `Download for Windows (.${primaryAsset.format})`
-                          : isAr
-                            ? 'تحميل لـ Windows 64-bit (.exe)'
-                            : 'Download for Windows 64-bit (.exe)'}
-                    </span>
-                  </button>
+                  {primaryAsset ? (
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleDownloadAsset(primaryAsset)}
+                      className="h-12 px-6 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-65 text-white dark:text-[#0B1117] text-sm font-semibold inline-flex items-center gap-2.5 cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>
+                        {isAr
+                          ? `تحميل مباشر لـ Windows (.${primaryAsset.format})`
+                          : `Download for Windows (.${primaryAsset.format})`}
+                      </span>
+                    </button>
+                  ) : loading ? (
+                    <button
+                      type="button"
+                      disabled
+                      className="h-12 px-6 rounded-lg bg-[var(--surface-subtle)] border border-[var(--border-hairline)] text-[var(--text-muted)] text-sm font-semibold inline-flex items-center gap-2.5 whitespace-nowrap"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>{isAr ? 'جاري فحص الإصدار المتاح...' : 'Checking installer...'}</span>
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={onOpenTerminal}
+                        className="h-12 px-6 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[#0B1117] text-sm font-semibold inline-flex items-center gap-2 cursor-pointer whitespace-nowrap transition-colors"
+                      >
+                        <span>{isAr ? 'تشغيل النظام على الويب الآن' : 'Launch Web App Now'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled
+                        className="h-12 px-5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)] text-xs font-semibold inline-flex items-center gap-2 cursor-not-allowed whitespace-nowrap"
+                      >
+                        <Download className="w-4 h-4 shrink-0" />
+                        <span>{isAr ? 'مثبّت Windows قيد النشر' : 'Windows installer not published yet'}</span>
+                      </button>
+                    </>
+                  )}
 
                   <button
                     type="button"
@@ -280,8 +303,8 @@ export function DownloadPortalPage({
                   {!loading && catalog?.status === 'no_release' && (
                     <div className="text-[var(--text-secondary)] leading-relaxed">
                       {isAr
-                        ? 'لم تُنشر حزمة تثبيت Windows (.exe / .msi) على خادم التحميل بعد. بمجرد نشر الإصدار سيبدأ التحميل المباشر من هذا الزر تلقائياً دون دخول GitHub.'
-                        : 'No Windows installer (.exe / .msi) is published on the download server yet. Once published, this button downloads it directly without visiting GitHub.'}
+                        ? 'لم يتم نشر ملف التثبيت (exe / msi) من سير عمل بناء Windows بعد. يمكنك استخدام النظام كاملاً عبر نسخة الويب الآن، وفور نشر الإصدار سيتفعل زر التحميل المباشر تلقائياً.'
+                        : 'No Windows installer (.exe / .msi) has been published from the Windows release workflow yet. Use the web app immediately, and this download button unlocks automatically once published.'}
                     </div>
                   )}
 
@@ -435,11 +458,20 @@ export function DownloadPortalPage({
                   </p>
                   <button
                     type="button"
+                    disabled={!exeAsset}
                     onClick={() => handleDownloadAsset(exeAsset)}
-                    className="h-9 px-4 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[#0B1117] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="h-9 px-4 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:bg-[var(--surface)] disabled:border disabled:border-[var(--border-hairline)] disabled:text-[var(--text-muted)] disabled:cursor-not-allowed text-white dark:text-[#0B1117] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>{isAr ? 'تنزيل .exe مباشرة' : 'Direct .exe Download'}</span>
+                    <span>
+                      {exeAsset
+                        ? isAr
+                          ? `تنزيل .exe مباشرة${formatSizeMb(exeAsset.sizeBytes) ? ` (${formatSizeMb(exeAsset.sizeBytes)})` : ''}`
+                          : `Direct .exe Download${formatSizeMb(exeAsset.sizeBytes) ? ` (${formatSizeMb(exeAsset.sizeBytes)})` : ''}`
+                        : isAr
+                          ? 'غير منشور بعد (.exe)'
+                          : 'Not published yet (.exe)'}
+                    </span>
                   </button>
                 </div>
 
@@ -454,11 +486,20 @@ export function DownloadPortalPage({
                   </p>
                   <button
                     type="button"
+                    disabled={!msiAsset}
                     onClick={() => handleDownloadAsset(msiAsset)}
-                    className="h-9 px-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface)] hover:bg-[var(--canvas)] text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="h-9 px-4 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface)] hover:bg-[var(--canvas)] disabled:text-[var(--text-muted)] disabled:cursor-not-allowed text-xs font-semibold text-[var(--text-primary)] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>{isAr ? 'تنزيل .msi مباشرة' : 'Direct .msi Download'}</span>
+                    <span>
+                      {msiAsset
+                        ? isAr
+                          ? `تنزيل .msi مباشرة${formatSizeMb(msiAsset.sizeBytes) ? ` (${formatSizeMb(msiAsset.sizeBytes)})` : ''}`
+                          : `Direct .msi Download${formatSizeMb(msiAsset.sizeBytes) ? ` (${formatSizeMb(msiAsset.sizeBytes)})` : ''}`
+                        : isAr
+                          ? 'غير منشور بعد (.msi)'
+                          : 'Not published yet (.msi)'}
+                    </span>
                   </button>
                 </div>
               </div>
