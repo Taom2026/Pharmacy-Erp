@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
+  isNativeTauriRuntime,
   nativeWindowClose,
   nativeWindowMinimize,
   nativeWindowToggleMaximize,
@@ -10,6 +11,7 @@ import { DesktopHeader, HeaderAlertItem } from './components/DesktopHeader';
 import { DesktopSidebar } from './components/DesktopSidebar';
 import { DesktopStatusBar } from './components/DesktopStatusBar';
 import { DownloadPortalPage } from './components/DownloadPortalPage';
+import { FirstRunSetupScreen } from './components/FirstRunSetupScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { PharmacyEmblem, TitleBar } from './components/TitleBar';
 import {
@@ -39,7 +41,12 @@ import { ArchitectureView, DatabaseView, InspectionView } from './components/vie
 import { ERP_MODULES } from './data/architectureData';
 import { translations } from './data/translations';
 import {
+  isAdminInitialized,
+  StoredAdminAccount,
+} from './store/adminAuthStore';
+import {
   applyBrandingAccent,
+  canManageOrgBranding,
   loadBranding,
   PharmacyBranding,
   resolveBrandName,
@@ -89,8 +96,11 @@ export default function App() {
     }
   });
 
+  const isDesktopRuntime = isNativeTauriRuntime();
+  const [adminConfigured, setAdminConfigured] = useState<boolean>(() => isAdminInitialized());
   const [erpState, setErpState] = useState<ErpState>(() => loadErpState());
   const [session, setSession] = useState<Session | null>(() => {
+    if (!isDesktopRuntime) return null;
     try {
       const saved = localStorage.getItem('pharmacy_erp_session_v1');
       return saved ? (JSON.parse(saved) as Session) : null;
@@ -100,18 +110,6 @@ export default function App() {
   });
 
   const [isOnline, setIsOnline] = useState(true);
-  const [showDownloadPortal, setShowDownloadPortal] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    const h = window.location.hash;
-    const normalizedPath = window.location.pathname.replace(/\/+$/, '');
-    return (
-      h === '#download' ||
-      h === '#capabilities' ||
-      h === '#requirements' ||
-      h === '#install' ||
-      normalizedPath.endsWith('/download')
-    );
-  });
   const [availableUpdateVersion, setAvailableUpdateVersion] = useState<string | null>(() => {
     const saved = loadUpdaterConfig().lastAvailableVersion;
     return saved && compareSemver(saved, APP_VERSION) > 0 ? saved : null;
@@ -206,35 +204,56 @@ export default function App() {
     saveErpState(next);
   };
 
-  useEffect(() => {
-    const onHash = () => {
-      const h = window.location.hash;
-      if (h === '#download' || h === '#capabilities' || h === '#requirements' || h === '#install') {
-        setShowDownloadPortal(true);
-      }
+  const handleSetupComplete = ({
+    account,
+    updatedBranding,
+  }: {
+    account: StoredAdminAccount;
+    updatedBranding: PharmacyBranding;
+  }) => {
+    // Sync the initial owner employee record with the newly created admin username & full name
+    const nextEmployees = erpState.employees.some((e) => e.id === account.userId)
+      ? erpState.employees.map((e) =>
+          e.id === account.userId
+            ? {
+                ...e,
+                orgId: account.orgId,
+                branchId: account.branchId,
+                username: account.username,
+                fullName: account.fullName,
+                roleId: 'owner' as RoleId,
+                isActive: true,
+              }
+            : e,
+        )
+      : [
+          {
+            id: account.userId,
+            orgId: account.orgId,
+            branchId: account.branchId,
+            username: account.username,
+            fullName: account.fullName,
+            roleId: 'owner' as RoleId,
+            phone: '-',
+            isActive: true,
+          },
+          ...erpState.employees,
+        ];
+    const nextState: ErpState = {
+      ...erpState,
+      employees: nextEmployees,
     };
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, []);
-
-  const handleOpenDownloadPortal = () => {
-    setShowDownloadPortal(true);
-    try {
-      window.history.replaceState(null, '', '#download');
-    } catch {
-      // Ignore history restrictions
-    }
-  };
-
-  const handleCloseDownloadPortal = () => {
-    setShowDownloadPortal(false);
-    try {
-      if (window.location.hash) {
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
-      }
-    } catch {
-      // Ignore history restrictions
-    }
+    handleUpdateState(nextState);
+    handleUpdateBranding(updatedBranding);
+    setAdminConfigured(true);
+    handleLogin({
+      orgId: account.orgId,
+      branchId: account.branchId,
+      userId: account.userId,
+      username: account.username,
+      fullName: account.fullName,
+      roleId: 'owner',
+    });
   };
 
   const handleLogin = (newSession: Session) => {
@@ -286,7 +305,9 @@ export default function App() {
     if (!handled) setShowCloseNotice(true);
   };
 
-  if (showDownloadPortal) {
+  // Website / browser visitors can ONLY access the official Download Portal.
+  // Login and workspace access are strictly restricted to the Windows Desktop app.
+  if (!isDesktopRuntime) {
     return (
       <DownloadPortalPage
         language={language}
@@ -295,7 +316,25 @@ export default function App() {
         primaryOrg={erpState.organizations[0]}
         onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
         onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
-        onOpenTerminal={handleCloseDownloadPortal}
+      />
+    );
+  }
+
+  // First launch inside the Windows Desktop app requires creating an admin username & password.
+  if (!adminConfigured) {
+    const initialOrg = erpState.organizations[0];
+    const initialBranch =
+      erpState.branches.find((b) => b.orgId === initialOrg?.id) ?? erpState.branches[0];
+    return (
+      <FirstRunSetupScreen
+        language={language}
+        theme={theme}
+        branding={branding}
+        initialOrg={initialOrg}
+        initialBranchId={initialBranch?.id ?? 'br-krt-01'}
+        onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
+        onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
+        onSetupComplete={handleSetupComplete}
       />
     );
   }
@@ -308,8 +347,6 @@ export default function App() {
         theme={theme}
         isOnline={isOnline}
         branding={branding}
-        onUpdateBranding={handleUpdateBranding}
-        onOpenDownloadPortal={handleOpenDownloadPortal}
         onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
         onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
         onToggleOnline={() => setIsOnline((p) => !p)}
@@ -522,7 +559,11 @@ export default function App() {
                     isOnline={isOnline}
                     orgId={org.id}
                     branding={branding}
-                    onOpenBranding={() => setShowBrandingModal(true)}
+                    onOpenBranding={
+                      canManageOrgBranding(session.roleId)
+                        ? () => setShowBrandingModal(true)
+                        : undefined
+                    }
                     onUpdateFound={setAvailableUpdateVersion}
                     onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
                     onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
@@ -620,14 +661,16 @@ export default function App() {
         onOpenDocs={() => setShowDocsModal(true)}
         onLogout={handleLogout}
       />
-      <BrandingCustomizerModal
-        open={showBrandingModal}
-        language={language}
-        branding={branding}
-        activeOrg={org}
-        onClose={() => setShowBrandingModal(false)}
-        onSave={handleUpdateBranding}
-      />
+      {canManageOrgBranding(session.roleId) && (
+        <BrandingCustomizerModal
+          open={showBrandingModal}
+          language={language}
+          branding={branding}
+          activeOrg={org}
+          onClose={() => setShowBrandingModal(false)}
+          onSave={handleUpdateBranding}
+        />
+      )}
     </div>
   );
 }

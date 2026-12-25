@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Image as ImageIcon, Palette, RotateCcw, Trash2, Upload, X } from 'lucide-react';
+import { Check, Image as ImageIcon, Lock, Palette, RotateCcw, Trash2, Upload, X } from 'lucide-react';
 import {
   ACCENT_PRESETS,
   DEFAULT_BRANDING,
@@ -7,6 +7,7 @@ import {
   LoginBackdropStyle,
   PharmacyBranding,
   resolveBrandName,
+  SYSTEM_BRAND,
   validateAndReadLogoFile,
 } from '../store/brandingStore';
 import { Language, Organization } from '../types/erp';
@@ -184,10 +185,23 @@ export function BrandingCustomizerModal({
         <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
           {tab === 'identity' ? (
             <>
+              {/* Immutable unified system name */}
+              <div className="flex items-center justify-between gap-3 px-4 py-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                    {isAr ? 'اسم النظام الموحد (ثابت ولا يمكن تغييره)' : 'Unified System Name (immutable)'}
+                  </div>
+                  <div className="text-sm font-bold text-[var(--text-primary)]" dir="ltr">
+                    {SYSTEM_BRAND.name}
+                  </div>
+                </div>
+                <Lock className="w-4 h-4 text-[var(--text-muted)] shrink-0" />
+              </div>
+
               {/* Logo upload & preset selector */}
               <div className="space-y-3">
                 <div className="text-xs font-semibold text-[var(--text-secondary)]">
-                  {isAr ? 'شعار الصيدلية / المؤسسة' : 'Pharmacy / Organization Logo'}
+                  {isAr ? 'شعار الصيدلية / المؤسسة (صلاحية مدير النظام)' : 'Pharmacy / Organization Logo (Admin Only)'}
                 </div>
                 <div className="flex flex-wrap items-center gap-3">
                   <BrandLogo branding={draft} size="lg" alt={previewName} />

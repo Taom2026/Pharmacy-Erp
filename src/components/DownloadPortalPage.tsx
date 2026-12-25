@@ -8,7 +8,7 @@ import {
   ShieldCheck,
   Sun,
 } from 'lucide-react';
-import { PharmacyBranding, resolveBrandName } from '../store/brandingStore';
+import { PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../store/brandingStore';
 import {
   APP_VERSION,
   DownloadAssetInfo,
@@ -29,7 +29,6 @@ interface DownloadPortalPageProps {
   primaryOrg: Organization | undefined;
   onToggleLanguage: () => void;
   onToggleTheme: () => void;
-  onOpenTerminal: () => void;
 }
 
 function formatSizeMb(bytes: number | null): string | null {
@@ -44,10 +43,9 @@ export function DownloadPortalPage({
   primaryOrg,
   onToggleLanguage,
   onToggleTheme,
-  onOpenTerminal,
 }: DownloadPortalPageProps) {
   const isAr = language === 'ar';
-  const brandName = resolveBrandName(branding, primaryOrg, language);
+  const orgName = resolveBrandName(branding, primaryOrg, language);
   const supportNote = isAr ? branding.supportNoteAr : branding.supportNoteEn;
 
   const [catalog, setCatalog] = useState<DownloadCatalogResult | null>(null);
@@ -150,8 +148,8 @@ export function DownloadPortalPage({
             href="#download"
             className="flex items-center gap-2.5 text-base font-bold tracking-tight text-[var(--text-primary)] whitespace-nowrap shrink-0"
           >
-            <BrandLogo branding={branding} size="sm" alt={brandName} />
-            <span className="truncate max-w-[200px] sm:max-w-[260px]">{brandName}</span>
+            <BrandLogo branding={branding} size="sm" alt={SYSTEM_BRAND.name} />
+            <span dir="ltr">{SYSTEM_BRAND.name}</span>
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-[var(--text-secondary)]">
@@ -169,13 +167,24 @@ export function DownloadPortalPage({
             </a>
           </nav>
 
-          <button
-            type="button"
-            onClick={onOpenTerminal}
-            className="h-9 px-4 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
-          >
-            {isAr ? 'تسجيل الدخول للويب' : 'Open Web Terminal'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleLanguage}
+              className="h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-primary)] text-xs font-medium flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+            >
+              <Languages className="w-3.5 h-3.5" />
+              <span>{isAr ? 'English' : 'العربية'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              aria-label={isAr ? 'تبديل المظهر' : 'Toggle theme'}
+              className="h-9 w-9 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-primary)] flex items-center justify-center cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -242,23 +251,14 @@ export function DownloadPortalPage({
                       <span>{isAr ? 'جاري فحص الإصدار المتاح...' : 'Checking installer...'}</span>
                     </button>
                   ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={onOpenTerminal}
-                        className="h-12 px-6 rounded-lg bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[#0B1117] text-sm font-semibold inline-flex items-center gap-2 cursor-pointer whitespace-nowrap transition-colors"
-                      >
-                        <span>{isAr ? 'تشغيل النظام على الويب الآن' : 'Launch Web App Now'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled
-                        className="h-12 px-5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)] text-xs font-semibold inline-flex items-center gap-2 cursor-not-allowed whitespace-nowrap"
-                      >
-                        <Download className="w-4 h-4 shrink-0" />
-                        <span>{isAr ? 'مثبّت Windows قيد النشر' : 'Windows installer not published yet'}</span>
-                      </button>
-                    </>
+                    <button
+                      type="button"
+                      disabled
+                      className="h-12 px-5 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)] text-xs font-semibold inline-flex items-center gap-2 cursor-not-allowed whitespace-nowrap"
+                    >
+                      <Download className="w-4 h-4 shrink-0" />
+                      <span>{isAr ? 'مثبّت Windows غير منشور بعد' : 'Windows installer not published yet'}</span>
+                    </button>
                   )}
 
                   <button
@@ -303,10 +303,16 @@ export function DownloadPortalPage({
                   {!loading && catalog?.status === 'no_release' && (
                     <div className="text-[var(--text-secondary)] leading-relaxed">
                       {isAr
-                        ? 'لم يتم نشر ملف التثبيت (exe / msi) من سير عمل بناء Windows بعد. يمكنك استخدام النظام كاملاً عبر نسخة الويب الآن، وفور نشر الإصدار سيتفعل زر التحميل المباشر تلقائياً.'
-                        : 'No Windows installer (.exe / .msi) has been published from the Windows release workflow yet. Use the web app immediately, and this download button unlocks automatically once published.'}
+                        ? 'لم يتم نشر ملف التثبيت (exe / msi) من سير عمل بناء Windows بعد. فور نشر الإصدار سيتفعل زر التحميل المباشر تلقائياً.'
+                        : 'No Windows installer (.exe / .msi) has been published from the Windows release workflow yet. This download button unlocks automatically once published.'}
                     </div>
                   )}
+
+                  <div className="text-[var(--text-muted)] leading-relaxed pt-1">
+                    {isAr
+                      ? 'لحماية بيانات الصيدلية، يعمل النظام حصرياً عبر تطبيق سطح المكتب لـ Windows — تم تعطيل تسجيل الدخول من الموقع الإلكتروني.'
+                      : 'For pharmacy data security, access is exclusive to the Windows desktop application. Web login is disabled.'}
+                  </div>
 
                   {!loading && catalog?.status === 'error' && (
                     <div className="text-[#D97706] dark:text-[#F59E0B]">
@@ -351,8 +357,8 @@ export function DownloadPortalPage({
                         'linear-gradient(145deg, var(--accent-soft) 0%, var(--surface-subtle) 100%)',
                     }}
                   >
-                    <BrandLogo branding={branding} size="xl" alt={brandName} />
-                    <div className="text-lg font-bold text-[var(--text-primary)]">{brandName}</div>
+                    <BrandLogo branding={branding} size="xl" alt={SYSTEM_BRAND.name} />
+                    <div className="text-lg font-bold text-[var(--text-primary)]" dir="ltr">{SYSTEM_BRAND.name}</div>
                     <div className="text-xs text-[var(--text-muted)]">Windows 10 / 11 · SQLite WAL</div>
                   </div>
                 )}
@@ -582,7 +588,13 @@ export function DownloadPortalPage({
       <footer className="border-t border-[var(--border-hairline)] bg-[var(--surface)]">
         <div className="max-w-[1200px] mx-auto px-5 md:px-8 py-8 flex flex-wrap items-center justify-between gap-4 text-xs text-[var(--text-muted)]">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span className="font-semibold text-[var(--text-primary)]">{brandName}</span>
+            <span className="font-semibold text-[var(--text-primary)]" dir="ltr">{SYSTEM_BRAND.name}</span>
+            {orgName !== SYSTEM_BRAND.name && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>{orgName}</span>
+              </>
+            )}
             <span aria-hidden="true">·</span>
             <span className="font-mono tabular-nums" dir="ltr">v{readyVersion}</span>
             {supportNote && (

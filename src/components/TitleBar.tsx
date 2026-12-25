@@ -1,6 +1,6 @@
 import { Minus, Square, Copy, X } from 'lucide-react';
 import { Translations } from '../data/translations';
-import { PharmacyBranding } from '../store/brandingStore';
+import { PharmacyBranding, SYSTEM_BRAND } from '../store/brandingStore';
 import { BrandLogo } from './BrandLogo';
 
 interface TitleBarProps {
@@ -51,7 +51,8 @@ export function TitleBar({
   onToggleMaximize,
   onClose,
 }: TitleBarProps) {
-  const displayTitle = brandTitle?.trim() || t.appName;
+  const orgTitle = brandTitle?.trim();
+  const showOrgTitle = Boolean(orgTitle && orgTitle !== SYSTEM_BRAND.name);
   return (
     <div
       className="no-print h-9 shrink-0 select-none flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--titlebar-bg)] text-[var(--text-primary)]"
@@ -59,13 +60,23 @@ export function TitleBar({
     >
       <div className="flex items-center gap-2.5 px-3 min-w-0">
         {branding ? (
-          <BrandLogo branding={branding} size="xs" alt={displayTitle} />
+          <BrandLogo branding={branding} size="xs" alt={orgTitle || SYSTEM_BRAND.name} />
         ) : (
           <PharmacyEmblem />
         )}
-        <span className="text-xs font-semibold whitespace-nowrap truncate">
-          {displayTitle}
+        <span className="text-xs font-bold whitespace-nowrap" dir="ltr">
+          {SYSTEM_BRAND.name}
         </span>
+        {showOrgTitle && (
+          <>
+            <span className="text-xs text-[var(--text-muted)]" aria-hidden="true">
+              ·
+            </span>
+            <span className="text-xs font-medium text-[var(--text-primary)] whitespace-nowrap truncate">
+              {orgTitle}
+            </span>
+          </>
+        )}
         <span className="hidden sm:inline text-xs text-[var(--text-muted)]" aria-hidden="true">
           ·
         </span>

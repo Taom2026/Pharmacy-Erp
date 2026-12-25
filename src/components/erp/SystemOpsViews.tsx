@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Activity, Download, HardDrive, Keyboard, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
 import { CloudUpdatesCard } from './CloudUpdatesCard';
-import { PharmacyBranding, resolveBrandName } from '../../store/brandingStore';
+import { PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../../store/brandingStore';
 import {
   formatMoneyMinor,
   generateCsvDownload,
@@ -869,7 +869,7 @@ export function SettingsView({
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <section className="surface-panel rounded-lg p-5 space-y-3">
           <h3 className="text-sm font-semibold">{isAr ? 'المظهر واللغة وهوية الصيدلية' : 'Appearance, Language & Branding'}</h3>
-          {branding && onOpenBranding && (
+          {branding && (
             <div className="flex items-center justify-between gap-3 p-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
               <div className="flex items-center gap-3 min-w-0">
                 <BrandLogo
@@ -878,22 +878,28 @@ export function SettingsView({
                   alt={resolveBrandName(branding, state.organizations.find((o) => o.id === orgId), language)}
                 />
                 <div className="min-w-0">
+                  <div className="text-[11px] font-medium text-[var(--text-muted)]" dir="ltr">
+                    {SYSTEM_BRAND.name}
+                  </div>
                   <div className="text-xs font-semibold text-[var(--text-primary)] truncate">
                     {resolveBrandName(branding, state.organizations.find((o) => o.id === orgId), language)}
                   </div>
-                  <div className="text-[11px] text-[var(--text-muted)] truncate">
-                    {isAr ? branding.welcomeTitleAr : branding.welcomeTitleEn}
-                  </div>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={onOpenBranding}
-                className="h-8 px-3 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[#0B1117] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Palette className="w-3.5 h-3.5" />
-                <span>{isAr ? 'تخصيص' : 'Customize'}</span>
-              </button>
+              {onOpenBranding ? (
+                <button
+                  type="button"
+                  onClick={onOpenBranding}
+                  className="h-8 px-3 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] text-white dark:text-[#0B1117] text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Palette className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'تخصيص المؤسسة' : 'Org Branding'}</span>
+                </button>
+              ) : (
+                <span className="text-[11px] text-[var(--text-muted)] whitespace-nowrap shrink-0">
+                  {isAr ? 'للمدير فقط' : 'Admin only'}
+                </span>
+              )}
             </div>
           )}
           <div className="flex flex-wrap gap-2">

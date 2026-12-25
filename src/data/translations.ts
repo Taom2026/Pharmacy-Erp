@@ -178,8 +178,8 @@ export interface Translations {
 
 export const translations: Record<Language, Translations> = {
   ar: {
-    appName: 'نظام إدارة سلسلة الصيدليات',
-    appSubtitle: 'Pharmacy Chain ERP',
+    appName: 'Pharmacy Chain ERP',
+    appSubtitle: 'نظام إدارة سلسلة الصيدليات',
     phaseTag: 'المرحلة 0 · بانتظار الاعتماد',
     windowControls: {
       minimize: 'تصغير',

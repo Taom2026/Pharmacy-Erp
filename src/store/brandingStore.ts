@@ -1,4 +1,17 @@
-import { Language, Organization, Theme } from '../types/erp';
+import { Language, Organization, RoleId, Theme } from '../types/erp';
+
+/**
+ * Unified, immutable system name across desktop, download portal, and settings.
+ * Organizations customize their own name and logo separately.
+ */
+export const SYSTEM_BRAND = Object.freeze({
+  name: 'Pharmacy Chain ERP',
+  version: '0.4.1',
+} as const);
+
+export function canManageOrgBranding(roleId: RoleId | undefined | null): boolean {
+  return roleId === 'owner' || roleId === 'chain_admin';
+}
 
 export type LogoPresetId = 'cross' | 'capsule' | 'leaf' | 'shield';
 export type AccentPresetId = 'teal' | 'emerald' | 'cobalt' | 'indigo' | 'plum' | 'slate';
@@ -224,11 +237,11 @@ export function resolveBrandName(
   if (language === 'ar') {
     if (branding.customNameAr.trim()) return branding.customNameAr.trim();
     if (org?.nameAr) return org.nameAr;
-    return 'نظام إدارة سلسلة الصيدليات';
+    return SYSTEM_BRAND.name;
   }
   if (branding.customNameEn.trim()) return branding.customNameEn.trim();
   if (org?.nameEn) return org.nameEn;
-  return 'Pharmacy Chain ERP';
+  return SYSTEM_BRAND.name;
 }
 
 export function validateAndReadLogoFile(
