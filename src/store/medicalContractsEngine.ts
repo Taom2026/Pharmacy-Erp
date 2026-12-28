@@ -165,7 +165,7 @@ export interface BeneficiaryInput {
   beneficiaryName: string;
   beneficiaryType: BeneficiaryType | '';
   relationship: 'same_person' | 'first_degree_relative' | '' | null;
-  prescriptionNo: string;
+  prescriptionNo?: string;
 }
 
 export function validateBeneficiaryInput(
@@ -196,10 +196,6 @@ export function validateBeneficiaryInput(
     relationship = input.beneficiaryType === 'employee' ? 'same_person' : 'first_degree_relative';
   } else if (input.beneficiaryType === 'relative_first_degree') {
     beneficiaryType = 'relative_first_degree';
-  }
-
-  if (institution.requiresPrescriptionNo && !input.prescriptionNo.trim()) {
-    return { ok: false, error: 'Prescription number is required for this institution.' };
   }
 
   return { ok: true, beneficiaryType, relationship };

@@ -6,7 +6,7 @@ import { Language, Organization, RoleId, Theme } from '../types/erp';
  */
 export const SYSTEM_BRAND = Object.freeze({
   name: 'TOM Pharmacy ERP',
-  version: '0.4.4',
+  version: '0.4.5',
 } as const);
 
 export function canManageOrgBranding(roleId: RoleId | undefined | null): boolean {
@@ -61,7 +61,7 @@ export const ALLOWED_LOGO_MIMES = new Set([
   'image/gif',
 ]);
 
-export const LOGIN_BACKDROP_URL = `${import.meta.env.BASE_URL}src/assets/images/pharmacy_login_backdrop_1798139557391.jpg`;
+export const LOGIN_BACKDROP_URL = `${import.meta.env?.BASE_URL ?? '/'}src/assets/images/pharmacy_login_backdrop_1798139557391.jpg`;
 
 export const ACCENT_PRESETS: AccentPalette[] = [
   {

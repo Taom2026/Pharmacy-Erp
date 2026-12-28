@@ -23,6 +23,7 @@ import {
   postPurchaseTransaction,
   postSaleTransaction,
   reverseJournalEntry,
+  toggleBankAccountStatus,
   toggleCashboxShift,
   updateEmployeeSecurity,
   updateExchangeRate,
@@ -709,13 +710,46 @@ export function BanksView({ state, language, orgId, branchId, actor, onUpdateSta
         </div>
         <table className="w-full text-xs border-collapse">
           <tbody className="divide-y divide-[var(--border-hairline)]">
-            {banks.map((b) => (
-              <tr key={b.id}>
-                <td className="py-3 px-4 font-semibold">{b.bankName}</td>
-                <td className="py-3 px-4 font-mono text-[var(--text-secondary)]" dir="ltr">{b.accountNumber}</td>
-                <td className="py-3 px-4 font-mono text-end">{b.currency}</td>
-              </tr>
-            ))}
+            {banks.map((b) => {
+              const active = b.isActive !== false;
+              return (
+                <tr key={b.id}>
+                  <td className="py-3 px-4 font-semibold">{b.bankName}</td>
+                  <td className="py-3 px-4 font-mono text-[var(--text-secondary)]" dir="ltr">{b.accountNumber}</td>
+                  <td className="py-3 px-4 font-mono">{b.currency}</td>
+                  <td className="py-3 px-4">
+                    <span className={`font-semibold ${active ? 'text-[#16A34A]' : 'text-[var(--text-muted)]'}`}>
+                      {active ? (isAr ? 'نشط' : 'Active') : (isAr ? 'غير نشط' : 'Inactive')}
+                    </span>
+                  </td>
+                  <td className="py-3 px-4 text-end">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await toggleBankAccountStatus(state, {
+                          orgId,
+                          branchId,
+                          actor,
+                          bankId: b.id,
+                          isActive: !active,
+                        });
+                        if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
+                        onUpdateState(res.state);
+                        setMsg({
+                          ok: true,
+                          text: active
+                            ? (isAr ? 'تم إيقاف الحساب البنكي ولن يظهر في الدفع الجديد.' : 'Bank account deactivated.')
+                            : (isAr ? 'تم تفعيل الحساب البنكي.' : 'Bank account activated.'),
+                        });
+                      }}
+                      className="h-7 px-2.5 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] text-[11px] font-medium cursor-pointer"
+                    >
+                      {active ? (isAr ? 'إيقاف' : 'Deactivate') : (isAr ? 'تفعيل' : 'Activate')}
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </section>

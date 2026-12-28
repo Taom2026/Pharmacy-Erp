@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Barcode,
+  CheckCircle2,
   Download,
   Minus,
   Pencil,
@@ -11,8 +12,18 @@ import {
   Trash2,
 } from 'lucide-react';
 import { BarcodeLabelModal } from '../BarcodeLabelModal';
+import { ReceiptPreview } from './ReceiptPreview';
 import { formatMoneyMinor, generateCsvDownload } from '../../bridge/desktopBridge';
 import { ERP_MODULES } from '../../data/architectureData';
+import {
+  lookupProductByBarcode,
+  playScannerBeep,
+  ScannerKeystrokeDetector,
+} from '../../store/barcodeLookup';
+import { DEFAULT_BRANDING, PharmacyBranding } from '../../store/brandingStore';
+import { dispatchThermalReceiptPrint } from '../../store/hardwarePrintService';
+import { loadHardwareSettings, saveHardwareSettings } from '../../store/hardwareStore';
+import { buildReceiptPrintData } from '../../store/receiptDataBuilder';
 import {
   addProductValidated,
   addStockAdjustment,
@@ -23,6 +34,8 @@ import {
   postBranchTransfer,
   postSalesReturn,
   postSaleTransaction,
+  recordReceiptReprintAudit,
+  registerAltBarcodeForProduct,
   updateProduct,
 } from '../../store/erpStore';
 import {
@@ -33,6 +46,12 @@ import {
   resolveApplicableRule,
 } from '../../store/medicalContractsEngine';
 import {
+  formatInvoicePaymentSummary,
+  getActiveOrgBanks,
+  getPaymentMethodLabel,
+  PaymentSplitInput,
+} from '../../store/paymentsHelper';
+import {
   BeneficiaryType,
   ErpModuleId,
   ErpState,
@@ -42,6 +61,7 @@ import {
   RoleId,
   SaleInvoice,
 } from '../../types/erp';
+import { HardwareSettings } from '../../types/hardware';
 
 interface SharedErpProps {
   state: ErpState;
@@ -52,6 +72,7 @@ interface SharedErpProps {
   roleId?: RoleId;
   permissions?: Set<PermissionId>;
   isSystemAdmin?: boolean;
+  branding?: PharmacyBranding;
   onUpdateState: (next: ErpState) => void;
   onNavigate?: (mod: ErpModuleId) => void;
 }
@@ -238,16 +259,37 @@ export function PosSalesView({
   actor,
   permissions,
   isSystemAdmin,
+  branding,
   onUpdateState,
+  onNavigate,
 }: SharedErpProps) {
   const isAr = language === 'ar';
   const canInvoiceContract = Boolean(isSystemAdmin || !permissions || permissions.has('contracts.invoice'));
   const canOverrideContract = Boolean(isSystemAdmin || permissions?.has('contracts.override'));
+  const canAddProducts = Boolean(isSystemAdmin || permissions?.has('products.add'));
+
+  const [hardwareSettings, setHardwareSettings] = useState<HardwareSettings>(() => loadHardwareSettings());
+  const [scannerEnabled, setScannerEnabled] = useState<boolean>(() => loadHardwareSettings().scanner.enabledByDefault);
+  const [lastScanBadge, setLastScanBadge] = useState<{ barcode: string; status: 'ok' | 'err'; label: string } | null>(null);
+  const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
+  const [linkTargetProductId, setLinkTargetProductId] = useState<string>('');
+  const [printStatus, setPrintStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [isPrinting, setIsPrinting] = useState(false);
+  const [lastReceiptIsReprint, setLastReceiptIsReprint] = useState(false);
+  const [lastReceiptPrintedOnce, setLastReceiptPrintedOnce] = useState(false);
+  const [lastReceiptPaidOverride, setLastReceiptPaidOverride] = useState<number | undefined>(undefined);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const scannerDetectorRef = useRef(new ScannerKeystrokeDetector());
 
   const [query, setQuery] = useState('');
   const [cart, setCart] = useState<{ productId: string; qty: number }[]>([]);
   const [customerId, setCustomerId] = useState<string>('');
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bank' | 'credit'>('cash');
+  const [selectedBankId, setSelectedBankId] = useState<string>('');
+  const [bankReferenceNo, setBankReferenceNo] = useState<string>('');
+  const [mixedMode, setMixedMode] = useState<boolean>(false);
+  const [splitRows, setSplitRows] = useState<{ id: string; method: 'cash' | 'bank' | 'credit'; bankId: string; amount: string; ref: string }[]>([]);
   const [tenderedCash, setTenderedCash] = useState<string>('');
   const [receiptQuery, setReceiptQuery] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
@@ -261,10 +303,11 @@ export function PosSalesView({
   const [beneficiaryName, setBeneficiaryName] = useState<string>('');
   const [beneficiaryType, setBeneficiaryType] = useState<BeneficiaryType>('employee');
   const [relationship, setRelationship] = useState<'same_person' | 'first_degree_relative' | ''>('');
-  const [prescriptionNo, setPrescriptionNo] = useState<string>('');
   const [overrideEnabled, setOverrideEnabled] = useState(false);
   const [overridePatientPct, setOverridePatientPct] = useState('');
   const [overrideReason, setOverrideReason] = useState('');
+
+  const activeBanks = useMemo(() => getActiveOrgBanks(state.banks, orgId), [state.banks, orgId]);
 
   const products = state.products.filter((p) => p.orgId === orgId);
   const customers = state.customers.filter((c) => c.orgId === orgId);
@@ -312,12 +355,30 @@ export function PosSalesView({
         p.tradeNameAr.toLowerCase().includes(q) ||
         p.tradeNameEn.toLowerCase().includes(q) ||
         p.barcode.includes(q) ||
+        (p.altBarcodes ?? []).some((b) => b.toLowerCase().includes(q)) ||
+        (p.internalCode ?? '').toLowerCase().includes(q) ||
         p.genericName.toLowerCase().includes(q)
     );
   }, [products, query]);
 
   const addToCart = (productId: string) => {
     setError(null);
+    const sellable = getAvailable(productId);
+    const currentInCart = cart.find((i) => i.productId === productId)?.qty ?? 0;
+    if (currentInCart + 1 > sellable) {
+      const prod = products.find((p) => p.id === productId);
+      const expQty = getExpiredQty(productId);
+      setError(
+        expQty > 0 && sellable === 0
+          ? isAr
+            ? `تعذّر إضافة ${prod?.tradeNameAr ?? ''}: المتوفر فقط منتهي الصلاحية (${expQty}) وتم حظره للسلامة.`
+            : `Cannot add ${prod?.tradeNameEn ?? ''}: only expired stock (${expQty}) exists.`
+          : isAr
+            ? `الكمية المطلوبة غير متوفرة لـ ${prod?.tradeNameAr ?? ''}. المتاح بالمخزون: ${sellable}`
+            : `Insufficient stock for ${prod?.tradeNameEn ?? ''}. Available: ${sellable}`
+      );
+      return false;
+    }
     setCart((prev) => {
       const existing = prev.find((i) => i.productId === productId);
       if (existing) {
@@ -325,7 +386,137 @@ export function PosSalesView({
       }
       return [...prev, { productId, qty: 1 }];
     });
+    return true;
   };
+
+  const activeOrg = useMemo(
+    () => state.organizations.find((o) => o.id === orgId),
+    [state.organizations, orgId],
+  );
+
+  const runReceiptPrint = useCallback(
+    async (
+      invoice: SaleInvoice,
+      options: { isReprint: boolean; currentState: ErpState; paidOverride?: number },
+    ) => {
+      setIsPrinting(true);
+      try {
+        const latestHw = loadHardwareSettings();
+        setHardwareSettings(latestHw);
+        const receiptData = buildReceiptPrintData({
+          invoice,
+          org: activeOrg,
+          branding: branding ?? DEFAULT_BRANDING,
+          printerConfig: latestHw.printer,
+          language,
+          banks: options.currentState.banks,
+          isReprint: options.isReprint,
+          amountPaidMinorOverride: options.paidOverride,
+        });
+        const res = await dispatchThermalReceiptPrint(receiptData, latestHw.printer);
+        setPrintStatus({
+          ok: res.ok,
+          text: isAr ? res.messageAr : res.messageEn,
+        });
+        if (options.isReprint) {
+          const audited = await recordReceiptReprintAudit(options.currentState, {
+            orgId,
+            branchId,
+            actor,
+            invoiceId: invoice.id,
+            receiptNo: invoice.receiptNo,
+            printerName: latestHw.printer.printerName,
+            transport: res.mode,
+          });
+          onUpdateState(audited);
+        }
+      } finally {
+        setIsPrinting(false);
+      }
+    },
+    [activeOrg, branding, language, isAr, orgId, branchId, actor, onUpdateState],
+  );
+
+  const processScannedBarcode = useCallback(
+    (rawBarcode: string) => {
+      const result = lookupProductByBarcode(products, rawBarcode);
+      const nowIso = new Date().toISOString();
+      const updatedHw = saveHardwareSettings({
+        ...loadHardwareSettings(),
+        scanner: {
+          ...loadHardwareSettings().scanner,
+          lastScannedBarcode: rawBarcode.trim(),
+          lastScannedAt: nowIso,
+        },
+      });
+      setHardwareSettings(updatedHw);
+
+      if (result.status === 'invalid') {
+        playScannerBeep('error', updatedHw.scanner.soundEnabled);
+        setError(isAr ? 'بيانات الباركود غير صالحة.' : 'Invalid barcode input.');
+        setLastScanBadge({ barcode: rawBarcode, status: 'err', label: isAr ? 'غير صالح' : 'Invalid' });
+        return;
+      }
+
+      if (result.status === 'not_found') {
+        playScannerBeep('error', updatedHw.scanner.soundEnabled);
+        setUnknownBarcode(result.barcode);
+        setLinkTargetProductId(products[0]?.id ?? '');
+        setError(isAr ? `المنتج غير مسجل (${result.barcode})` : `Product not registered (${result.barcode})`);
+        setLastScanBadge({ barcode: result.barcode, status: 'err', label: isAr ? 'المنتج غير مسجل' : 'Not registered' });
+        return;
+      }
+
+      const matchedProduct = result.product!;
+      setUnknownBarcode(null);
+      if (result.status === 'duplicate') {
+        setError(
+          isAr
+            ? `تنبيه: يوجد أكثر من صنف يشترك في الباركود (${result.barcode}). تم اختيار: ${matchedProduct.tradeNameAr}.`
+            : `Warning: Multiple products share barcode (${result.barcode}). Selected: ${matchedProduct.tradeNameEn}.`,
+        );
+      } else {
+        setError(null);
+      }
+
+      const sellable = getAvailable(matchedProduct.id);
+      const currentQty = cart.find((i) => i.productId === matchedProduct.id)?.qty ?? 0;
+      if (sellable <= 0 || currentQty + 1 > sellable) {
+        const expQty = getExpiredQty(matchedProduct.id);
+        playScannerBeep('error', updatedHw.scanner.soundEnabled);
+        setError(
+          expQty > 0 && sellable === 0
+            ? isAr
+              ? `تعذّر إضافة ${matchedProduct.tradeNameAr}: المتوفر فقط منتهي الصلاحية (${expQty}) وتم حظره للسلامة.`
+              : `Cannot add ${matchedProduct.tradeNameEn}: only expired stock (${expQty}) exists.`
+            : isAr
+              ? `المخزون غير كافٍ للصنف ${matchedProduct.tradeNameAr} (المتاح: ${sellable}).`
+              : `Insufficient stock for ${matchedProduct.tradeNameEn} (available: ${sellable}).`,
+        );
+        setLastScanBadge({
+          barcode: result.barcode,
+          status: 'err',
+          label: isAr ? 'مخزون غير كافٍ' : 'Out of stock',
+        });
+        return;
+      }
+
+      setCart((prev) => {
+        const existing = prev.find((i) => i.productId === matchedProduct.id);
+        if (existing) {
+          return prev.map((i) => (i.productId === matchedProduct.id ? { ...i, qty: i.qty + 1 } : i));
+        }
+        return [...prev, { productId: matchedProduct.id, qty: 1 }];
+      });
+      playScannerBeep('ok', updatedHw.scanner.soundEnabled);
+      setLastScanBadge({
+        barcode: result.barcode,
+        status: 'ok',
+        label: isAr ? matchedProduct.tradeNameAr : matchedProduct.tradeNameEn,
+      });
+    },
+    [products, cart, isAr, getAvailable, getExpiredQty],
+  );
 
   const updateQty = (productId: string, delta: number) => {
     setCart((prev) =>
@@ -396,10 +587,62 @@ export function PosSalesView({
 
   const handleCheckout = async () => {
     setError(null);
-    if (paymentMethod === 'credit' && !customerId) {
-      setError(isAr ? 'يرجى اختيار عميل للبيع الآجل.' : 'Select a customer for credit sales.');
-      return;
+    let splitsPayload: PaymentSplitInput[] | undefined;
+    if (mixedMode && patientDueMinor > 0) {
+      if (splitRows.length === 0) {
+        setError(isAr ? 'أضف دفعة واحدة على الأقل.' : 'Add at least one payment row.');
+        return;
+      }
+      splitsPayload = [];
+      for (const r of splitRows) {
+        const amtMinor = parseDecimalToMinor(r.amount) ?? 0;
+        if (amtMinor <= 0) {
+          setError(isAr ? 'كل دفعة يجب أن تكون بمبلغ أكبر من صفر.' : 'Each payment split must be greater than zero.');
+          return;
+        }
+        if (r.method === 'credit' && !customerId) {
+          setError(isAr ? 'يرجى اختيار عميل للبيع الآجل.' : 'Select a customer for credit payments.');
+          return;
+        }
+        if (r.method === 'bank' && !r.bankId) {
+          setError(
+            activeBanks.length === 0
+              ? (isAr ? 'لا توجد بنوك نشطة مسجلة. يرجى إضافة بنك من إدارة الحسابات البنكية أولاً.' : 'No active banks found. Add a bank account in Bank Accounts first.')
+              : (isAr ? 'يرجى اختيار البنك لإتمام الدفع عبر "بنكي".' : 'Select a bank for each Bank payment row.'),
+          );
+          return;
+        }
+        splitsPayload.push({
+          paymentMethod: r.method,
+          bankId: r.method === 'bank' ? r.bankId : null,
+          amountMinor: amtMinor,
+          referenceNo: r.ref.trim() || null,
+        });
+      }
+      const sumSplit = splitsPayload.reduce((s, p) => s + p.amountMinor, 0);
+      if (sumSplit !== patientDueMinor) {
+        setError(
+          isAr
+            ? `مجموع الدفعات (${(sumSplit / 100).toFixed(2)}) لا يطابق المبلغ المستحق (${(patientDueMinor / 100).toFixed(2)}).`
+            : `Split total (${(sumSplit / 100).toFixed(2)}) must equal amount due (${(patientDueMinor / 100).toFixed(2)}).`,
+        );
+        return;
+      }
+    } else {
+      if (paymentMethod === 'credit' && !customerId) {
+        setError(isAr ? 'يرجى اختيار عميل للبيع الآجل.' : 'Select a customer for credit sales.');
+        return;
+      }
+      if (paymentMethod === 'bank' && patientDueMinor > 0 && !selectedBankId) {
+        setError(
+          activeBanks.length === 0
+            ? (isAr ? 'لا توجد بنوك نشطة مسجلة. يرجى إضافة بنك من إدارة الحسابات البنكية أولاً.' : 'No active banks found. Add a bank account in Bank Accounts first.')
+            : (isAr ? 'يرجى اختيار البنك لإتمام الدفع عبر "بنكي".' : 'Please select a bank account.'),
+        );
+        return;
+      }
     }
+
     const overrideBps =
       overrideEnabled && canOverrideContract && overridePatientPct.trim() !== ''
         ? parsePercentToBps(overridePatientPct) ?? undefined
@@ -410,6 +653,9 @@ export function PosSalesView({
       actor,
       customerId: customerId || null,
       paymentMethod,
+      bankId: !mixedMode && paymentMethod === 'bank' ? selectedBankId : null,
+      bankReferenceNo: !mixedMode && paymentMethod === 'bank' ? bankReferenceNo : null,
+      payments: splitsPayload,
       items: cart,
       invoiceType,
       requestedDiscountMinor,
@@ -421,7 +667,6 @@ export function PosSalesView({
               beneficiaryName,
               beneficiaryType: effectiveBeneficiaryType,
               relationship: selectedInst.requiresRelationship ? (relationship || null) : null,
-              prescriptionNo,
               overridePatientRateBps: overrideBps,
               overrideReason: overrideEnabled ? overrideReason : undefined,
               canOverride: canOverrideContract,
@@ -433,23 +678,86 @@ export function PosSalesView({
       setError(res.error);
       return;
     }
+    const paidOverride =
+      !mixedMode && paymentMethod === 'cash' && tenderedCash.trim() !== ''
+        ? Math.max(0, Math.round((Number(tenderedCash) || 0) * 100))
+        : undefined;
     onUpdateState(res.state);
     setCart([]);
     setTenderedCash('');
+    setBankReferenceNo('');
+    setMixedMode(false);
+    setSplitRows([]);
     setDiscountInput('');
+    setUnknownBarcode(null);
     if (invoiceType === 'medical_contract') {
       setBeneficiaryCode('');
       setBeneficiaryName('');
-      setPrescriptionNo('');
       setRelationship('');
       setOverrideEnabled(false);
       setOverridePatientPct('');
       setOverrideReason('');
     }
+    setLastReceiptIsReprint(false);
+    setLastReceiptPrintedOnce(false);
+    setLastReceiptPaidOverride(paidOverride);
+    setPrintStatus(null);
     setLastReceipt(res.invoice);
+
+    // Auto-print only after the sale has been committed & saved.
+    // Printing failure never reverses or duplicates the sale.
+    const latestHw = loadHardwareSettings();
+    if (latestHw.printer.autoPrint) {
+      setLastReceiptPrintedOnce(true);
+      void runReceiptPrint(res.invoice, {
+        isReprint: false,
+        currentState: res.state,
+        paidOverride,
+      });
+    }
   };
 
   const hasRxInCart = cart.some((i) => products.find((p) => p.id === i.productId)?.requiresRx);
+
+  // Global USB HID Keyboard Wedge scanner listener (respects active typing fields & dialogs)
+  const processScanRef = useRef(processScannedBarcode);
+  processScanRef.current = processScannedBarcode;
+  const hwRef = useRef(hardwareSettings);
+  hwRef.current = hardwareSettings;
+
+  useEffect(() => {
+    if (!scannerEnabled || lastReceipt !== null) {
+      scannerDetectorRef.current.reset();
+      return;
+    }
+
+    const onScannerKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+      const isPosSearchBox = isEditable && target === searchInputRef.current;
+
+      // Never intercept Enter/manual typing inside non-search form fields unless it matches a rapid burst
+      const outcome = scannerDetectorRef.current.feedKey(
+        e.key,
+        performance.now(),
+        hwRef.current.scanner,
+      );
+      if (outcome.kind === 'scan') {
+        if (!isEditable || isPosSearchBox) {
+          e.preventDefault();
+          if (isPosSearchBox) setQuery('');
+          processScanRef.current(outcome.barcode);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', onScannerKey);
+    return () => window.removeEventListener('keydown', onScannerKey);
+  }, [scannerEnabled, lastReceipt]);
 
   useEffect(() => {
     const onPosKey = (e: KeyboardEvent) => {
@@ -469,26 +777,21 @@ export function PosSalesView({
     if (e.key !== 'Enter') return;
     const q = query.trim();
     if (!q) return;
-    const exact = products.find((p) => p.barcode === q);
-    const match = exact ?? (filteredProducts.length === 1 ? filteredProducts[0] : undefined);
-    if (match) {
-      e.preventDefault();
-      const sellable = getAvailable(match.id);
-      if (sellable > 0) {
-        addToCart(match.id);
+    e.preventDefault();
+    const lookup = lookupProductByBarcode(products, q);
+    if (lookup.status === 'found' || lookup.status === 'duplicate') {
+      processScannedBarcode(q);
+      setQuery('');
+      return;
+    }
+    if (filteredProducts.length === 1) {
+      if (addToCart(filteredProducts[0].id)) {
         setQuery('');
-      } else {
-        const expQty = getExpiredQty(match.id);
-        setError(
-          expQty > 0
-            ? isAr
-              ? `تعذّر إضافة ${match.tradeNameAr}: المتوفر فقط منتهي الصلاحية (${expQty}) وتم حظره للسلامة.`
-              : `Cannot add ${match.tradeNameEn}: only expired stock (${expQty}) exists and is blocked for safety.`
-            : isAr
-              ? `الصنف ${match.tradeNameAr} غير متوفر بالمخزون الحالي.`
-              : `${match.tradeNameEn} is out of stock in this branch.`
-        );
       }
+      return;
+    }
+    if (/^[A-Za-z0-9\-_]{4,}$/.test(q)) {
+      processScannedBarcode(q);
     }
   };
 
@@ -497,9 +800,132 @@ export function PosSalesView({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Product Catalog / Barcode Picker */}
         <section className="lg:col-span-7 space-y-3">
+          {/* USB HID Barcode Scanner Toolbar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-3 py-2 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setScannerEnabled((prev) => !prev);
+                scannerDetectorRef.current.reset();
+              }}
+              className={`h-8 px-3 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer border transition-colors ${
+                scannerEnabled
+                  ? 'bg-[#16A34A] text-white border-[#16A34A]'
+                  : 'bg-[var(--surface)] text-[var(--text-primary)] border-[var(--border-hairline)]'
+              }`}
+            >
+              <Barcode className="w-3.5 h-3.5" />
+              <span>{isAr ? 'تفعيل قارئ الباركود' : 'Enable Barcode Scanner'}</span>
+            </button>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {scannerEnabled && (
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#16A34A] dark:text-[#4ADE80]">
+                  <span className="w-2 h-2 rounded-full bg-[#16A34A] animate-pulse" />
+                  {isAr ? 'جاهز لمسح USB HID' : 'USB HID Ready'}
+                </span>
+              )}
+              {lastScanBadge && (
+                <span
+                  className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                    lastScanBadge.status === 'ok'
+                      ? 'border-[#16A34A]/35 bg-[#16A34A]/10 text-[#15803D] dark:text-[#4ADE80]'
+                      : 'border-[#DC2626]/35 bg-[#DC2626]/10 text-[#B91C1C] dark:text-[#F87171]'
+                  }`}
+                  dir="ltr"
+                >
+                  {lastScanBadge.barcode} · {lastScanBadge.label}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Unknown Barcode Action Card */}
+          {unknownBarcode && (
+            <div className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/5 p-3 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-bold text-[#DC2626] flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{isAr ? 'المنتج غير مسجل' : 'Product Not Registered'}</span>
+                  <span className="font-mono text-[var(--text-primary)]" dir="ltr">({unknownBarcode})</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setUnknownBarcode(null)}
+                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  {isAr ? 'إغلاق' : 'Dismiss'}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery(unknownBarcode);
+                    searchInputRef.current?.focus();
+                  }}
+                  className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium cursor-pointer"
+                >
+                  {isAr ? 'بحث يدوي' : 'Search Manually'}
+                </button>
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={linkTargetProductId}
+                    onChange={(e) => setLinkTargetProductId(e.target.value)}
+                    className="h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] max-w-[190px]"
+                  >
+                    {products.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {isAr ? p.tradeNameAr : p.tradeNameEn}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!linkTargetProductId) return;
+                      const res = await registerAltBarcodeForProduct(state, {
+                        orgId,
+                        branchId,
+                        actor,
+                        productId: linkTargetProductId,
+                        barcode: unknownBarcode,
+                      });
+                      if (!res.ok) {
+                        setError(res.error);
+                        return;
+                      }
+                      onUpdateState(res.state);
+                      setError(null);
+                      setUnknownBarcode(null);
+                      setLastScanBadge({
+                        barcode: unknownBarcode,
+                        status: 'ok',
+                        label: isAr ? `تم الربط: ${res.product.tradeNameAr}` : `Linked: ${res.product.tradeNameEn}`,
+                      });
+                    }}
+                    className="h-8 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer"
+                  >
+                    {isAr ? 'تسجيل الباركود لصنف موجود' : 'Link to Existing'}
+                  </button>
+                </div>
+                {canAddProducts && onNavigate && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('products')}
+                    className="h-8 px-3 rounded border border-[var(--accent)] text-[var(--accent)] font-semibold cursor-pointer"
+                  >
+                    {isAr ? 'فتح تسجيل صنف جديد' : 'Open Product Registration'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="relative">
             <Search className="w-4 h-4 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
             <input
+              ref={searchInputRef}
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -724,19 +1150,6 @@ export function PosSalesView({
                   </label>
                 )}
 
-                {selectedInst.requiresPrescriptionNo && (
-                  <label className="block space-y-1">
-                    <span className="text-[var(--text-secondary)]">{isAr ? 'رقم الوصفة الطبية *' : 'Prescription Number *'}</span>
-                    <input
-                      value={prescriptionNo}
-                      onChange={(e) => setPrescriptionNo(e.target.value)}
-                      placeholder="RX-2026-..."
-                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
-                      dir="ltr"
-                    />
-                  </label>
-                )}
-
                 {applicableRule && (
                   <div className="text-[11px] font-mono text-[var(--text-secondary)] flex flex-wrap justify-between gap-1 pt-1 border-t border-[var(--border-hairline)]" dir="ltr">
                     <span>Rule v{applicableRule.version}: Pt {formatBpsPercent(applicableRule.patientRateBps)} / Inst {formatBpsPercent(applicableRule.institutionRateBps)}</span>
@@ -789,19 +1202,224 @@ export function PosSalesView({
               ))}
             </select>
 
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs">
-              {(['cash', 'bank', 'credit'] as const).map((m) => (
+            <div className="space-y-2">
+              <div className="grid grid-cols-4 gap-1 p-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs">
+                {(['cash', 'bank', 'credit'] as const).map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => {
+                      setMixedMode(false);
+                      setPaymentMethod(m);
+                      if (m !== 'bank') {
+                        setSelectedBankId('');
+                        setBankReferenceNo('');
+                      }
+                    }}
+                    className={`h-8 rounded font-medium cursor-pointer ${
+                      !mixedMode && paymentMethod === m ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {getPaymentMethodLabel(m, language)}
+                  </button>
+                ))}
                 <button
-                  key={m}
                   type="button"
-                  onClick={() => setPaymentMethod(m)}
+                  onClick={() => {
+                    if (!mixedMode && splitRows.length === 0) {
+                      const defaultHalf = Math.floor(patientDueMinor / 2);
+                      const rest = patientDueMinor - defaultHalf;
+                      setSplitRows([
+                        { id: `sp-1`, method: 'cash', bankId: '', amount: defaultHalf > 0 ? (defaultHalf / 100).toFixed(2) : '', ref: '' },
+                        { id: `sp-2`, method: 'bank', bankId: activeBanks[0]?.id ?? '', amount: rest > 0 ? (rest / 100).toFixed(2) : '', ref: '' },
+                      ]);
+                    }
+                    setMixedMode(true);
+                  }}
                   className={`h-8 rounded font-medium cursor-pointer ${
-                    paymentMethod === m ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'
+                    mixedMode ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'
                   }`}
                 >
-                  {m === 'cash' ? (isAr ? 'نقدي' : 'Cash') : m === 'bank' ? (isAr ? 'بنكك/تحويل' : 'Bank') : isAr ? 'آجل' : 'Credit'}
+                  {getPaymentMethodLabel('mixed', language)}
                 </button>
-              ))}
+              </div>
+
+              {!mixedMode && paymentMethod === 'bank' && (
+                <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 space-y-2 text-xs">
+                  {activeBanks.length === 0 ? (
+                    <div className="text-[11px] font-medium text-[#DC2626]">
+                      {isAr
+                        ? 'لا توجد بنوك نشطة مسجلة. يرجى إضافة بنك من قسم إدارة الحسابات البنكية أولاً.'
+                        : 'No active banks found. Please add an active bank in Bank Accounts settings first.'}
+                    </div>
+                  ) : (
+                    <>
+                      <label className="block space-y-1">
+                        <span className="text-[var(--text-secondary)] font-medium">
+                          {isAr ? 'اختر البنك *' : 'Select Bank *'}
+                        </span>
+                        <select
+                          required
+                          value={selectedBankId}
+                          onChange={(e) => setSelectedBankId(e.target.value)}
+                          className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
+                        >
+                          <option value="">{isAr ? 'اختر البنك' : 'Select Bank'}</option>
+                          {activeBanks.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.bankName} ({b.currency})
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block space-y-1">
+                        <span className="text-[var(--text-muted)]">
+                          {isAr ? 'رقم المرجع / الإشعار البنكي (اختياري)' : 'Bank Reference No. (optional)'}
+                        </span>
+                        <input
+                          value={bankReferenceNo}
+                          onChange={(e) => setBankReferenceNo(e.target.value)}
+                          placeholder={isAr ? 'مثال: TRX-123456' : 'e.g. TRX-123456'}
+                          className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
+                          dir="ltr"
+                        />
+                      </label>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {mixedMode && (() => {
+                const splitSumMinor = splitRows.reduce((s, r) => s + (parseDecimalToMinor(r.amount) ?? 0), 0);
+                const diffMinor = patientDueMinor - splitSumMinor;
+                return (
+                  <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 space-y-2 text-xs">
+                    {splitRows.map((row, idx) => (
+                      <div key={row.id} className="space-y-1.5 pb-2 border-b border-[var(--border-hairline)] last:border-b-0 last:pb-0">
+                        <div className="flex items-center gap-1.5">
+                          <select
+                            value={row.method}
+                            onChange={(e) => {
+                              const nextMethod = e.target.value as 'cash' | 'bank' | 'credit';
+                              setSplitRows((prev) =>
+                                prev.map((item) =>
+                                  item.id === row.id
+                                    ? { ...item, method: nextMethod, bankId: nextMethod === 'bank' ? (item.bankId || activeBanks[0]?.id || '') : '' }
+                                    : item,
+                                ),
+                              );
+                            }}
+                            className="h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
+                          >
+                            <option value="cash">{getPaymentMethodLabel('cash', language)}</option>
+                            <option value="bank">{getPaymentMethodLabel('bank', language)}</option>
+                            <option value="credit">{getPaymentMethodLabel('credit', language)}</option>
+                          </select>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            value={row.amount}
+                            onChange={(e) =>
+                              setSplitRows((prev) =>
+                                prev.map((item) => (item.id === row.id ? { ...item, amount: e.target.value } : item)),
+                              )
+                            }
+                            placeholder={isAr ? 'المبلغ' : 'Amount'}
+                            className="h-8 flex-1 min-w-0 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono text-end"
+                            dir="ltr"
+                          />
+                          {splitRows.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => setSplitRows((prev) => prev.filter((item) => item.id !== row.id))}
+                              className="h-8 px-2 rounded border border-[var(--border-hairline)] text-[#DC2626] hover:bg-[#DC2626]/10 cursor-pointer"
+                              aria-label={isAr ? 'حذف الدفعة' : 'Remove payment'}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        {row.method === 'bank' && (
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <select
+                              required
+                              value={row.bankId}
+                              onChange={(e) =>
+                                setSplitRows((prev) =>
+                                  prev.map((item) => (item.id === row.id ? { ...item, bankId: e.target.value } : item)),
+                                )
+                              }
+                              className="h-7 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-[11px]"
+                            >
+                              <option value="">{isAr ? 'اختر البنك' : 'Select Bank'}</option>
+                              {activeBanks.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.bankName}
+                                </option>
+                              ))}
+                            </select>
+                            <input
+                              value={row.ref}
+                              onChange={(e) =>
+                                setSplitRows((prev) =>
+                                  prev.map((item) => (item.id === row.id ? { ...item, ref: e.target.value } : item)),
+                                )
+                              }
+                              placeholder={isAr ? 'رقم المرجع (اختياري)' : 'Ref (optional)'}
+                              className="h-7 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono text-[11px]"
+                              dir="ltr"
+                            />
+                          </div>
+                        )}
+                        {idx === splitRows.length - 1 && diffMinor > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextAmt = (parseDecimalToMinor(row.amount) ?? 0) + diffMinor;
+                              setSplitRows((prev) =>
+                                prev.map((item) => (item.id === row.id ? { ...item, amount: (nextAmt / 100).toFixed(2) } : item)),
+                              );
+                            }}
+                            className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                          >
+                            {isAr ? `إضافة المتبقي (${formatMoneyMinor(diffMinor)})` : `Fill remaining (${formatMoneyMinor(diffMinor)})`}
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                    <div className="flex items-center justify-between pt-1.5 border-t border-[var(--border-hairline)]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSplitRows((prev) => [
+                            ...prev,
+                            {
+                              id: `sp-${Date.now()}-${prev.length}`,
+                              method: 'bank',
+                              bankId: activeBanks[0]?.id ?? '',
+                              amount: diffMinor > 0 ? (diffMinor / 100).toFixed(2) : '',
+                              ref: '',
+                            },
+                          ])
+                        }
+                        className="text-[11px] font-semibold text-[var(--accent)] hover:underline flex items-center gap-1 cursor-pointer"
+                      >
+                        <Plus className="w-3 h-3" />
+                        {isAr ? 'إضافة دفعة / بنك آخر' : 'Add payment / bank'}
+                      </button>
+                      <span
+                        className={`font-mono text-[11px] font-semibold ${diffMinor === 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
+                        dir="ltr"
+                      >
+                        {diffMinor === 0
+                          ? (isAr ? 'متطابق ✓' : 'Balanced ✓')
+                          : `${isAr ? 'فرق:' : 'Diff:'} ${formatMoneyMinor(diffMinor)}`}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {invoiceType === 'medical_contract' && contractPreview && contractPreview.ok ? (
@@ -844,7 +1462,7 @@ export function PosSalesView({
               </div>
             )}
 
-            {paymentMethod === 'cash' && patientDueMinor > 0 && (() => {
+            {!mixedMode && paymentMethod === 'cash' && patientDueMinor > 0 && (() => {
               const tenderedMinor = Math.round((Number(tenderedCash) || 0) * 100);
               const changeMinor = tenderedMinor - patientDueMinor;
               const quickSteps = [
@@ -925,7 +1543,15 @@ export function PosSalesView({
         const orgSales = state.sales.filter((s) => s.orgId === orgId);
         const rq = receiptQuery.trim().toLowerCase();
         const visibleSales = rq
-          ? orgSales.filter((s) => s.receiptNo.toLowerCase().includes(rq) || s.customerName.toLowerCase().includes(rq) || s.paymentMethod.includes(rq))
+          ? orgSales.filter((s) => {
+              const summary = formatInvoicePaymentSummary(s, state.banks, language).toLowerCase();
+              return (
+                s.receiptNo.toLowerCase().includes(rq) ||
+                s.customerName.toLowerCase().includes(rq) ||
+                s.paymentMethod.includes(rq) ||
+                summary.includes(rq)
+              );
+            })
           : orgSales;
         return (
         <section className="surface-panel rounded-lg overflow-hidden">
@@ -945,7 +1571,7 @@ export function PosSalesView({
                   generateCsvDownload(
                     'sales_receipts.csv',
                     ['Receipt No', 'Date', 'Customer', 'Payment', 'Total SDG', 'Cashier'],
-                    visibleSales.map((inv) => [inv.receiptNo, inv.createdAt, inv.customerName, inv.paymentMethod, (inv.totalMinor / 100).toFixed(2), inv.createdBy])
+                    visibleSales.map((inv) => [inv.receiptNo, inv.createdAt, inv.customerName, formatInvoicePaymentSummary(inv, state.banks, language), (inv.totalMinor / 100).toFixed(2), inv.createdBy])
                   )
                 }
                 className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium flex items-center gap-1 cursor-pointer"
@@ -973,18 +1599,24 @@ export function PosSalesView({
                     <tr key={inv.id} className="hover:bg-[var(--surface-subtle)]">
                       <td className="py-2.5 px-4 font-mono font-semibold" dir="ltr">{inv.receiptNo}</td>
                       <td className="py-2.5 px-4">{inv.customerName}</td>
-                      <td className="py-2.5 px-4 font-mono">{inv.paymentMethod}</td>
+                      <td className="py-2.5 px-4">{formatInvoicePaymentSummary(inv, state.banks, language)}</td>
                       <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">
                         {formatMoneyMinor(inv.totalMinor)}
                       </td>
                       <td className="py-2.5 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
                         <button
                           type="button"
-                          onClick={() => setLastReceipt(inv)}
+                          onClick={() => {
+                            setLastReceiptIsReprint(true);
+                            setLastReceiptPrintedOnce(true);
+                            setLastReceiptPaidOverride(undefined);
+                            setPrintStatus(null);
+                            setLastReceipt(inv);
+                          }}
                           className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
                         >
                           <Printer className="w-3.5 h-3.5" />
-                          {isAr ? 'عرض' : 'View'}
+                          {isAr ? 'إعادة طباعة' : 'Reprint'}
                         </button>
                         {(state.salesReturns ?? []).some((r) => r.originalInvoiceId === inv.id) ? (
                           <span className="text-[11px] font-mono text-[#D97706]">
@@ -1019,75 +1651,114 @@ export function PosSalesView({
         );
       })()}
 
-      {/* Printable Receipt Modal */}
+      {/* Completed Invoice & Arabic RTL Thermal Receipt Modal */}
       {lastReceipt && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true">
-          <div className="surface-panel rounded-lg max-w-md w-full p-6 space-y-4">
-            <div className="text-center border-b border-[var(--border-hairline)] pb-3 space-y-1">
-              <div className="text-base font-bold">{isAr ? 'إيصال بيع صيدلية' : 'Pharmacy Sales Receipt'}</div>
-              <div className="text-xs font-mono text-[var(--text-muted)]" dir="ltr">
-                {lastReceipt.receiptNo} · {lastReceipt.createdAt.slice(0, 19).replace('T', ' ')}
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="surface-panel rounded-lg max-w-md w-full max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2">
+              <div className="text-sm font-bold flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#16A34A]" />
+                <span>
+                  {lastReceiptIsReprint
+                    ? isAr ? 'إعادة طباعة الفاتورة' : 'Reprint Invoice'
+                    : isAr ? 'تم إتمام البيع بنجاح' : 'Sale Completed'}
+                </span>
               </div>
+              <span className="font-mono text-xs text-[var(--text-muted)]" dir="ltr">
+                {lastReceipt.receiptNo}
+              </span>
             </div>
-            <div className="divide-y divide-[var(--border-hairline)] text-xs">
-              {lastReceipt.lines.map((line, i) => (
-                <div key={i} className="py-2 flex justify-between gap-2">
-                  <div>
-                    <div className="font-medium">{line.productName}</div>
-                    <div className="font-mono text-[var(--text-muted)]" dir="ltr">
-                      Lot {line.lotNumber} · {line.qty} × {formatMoneyMinor(line.unitPriceMinor)}
-                    </div>
-                  </div>
-                  <div className="font-mono tabular-nums font-semibold" dir="ltr">
-                    {formatMoneyMinor(line.lineTotalMinor)}
-                  </div>
-                </div>
-              ))}
+
+            <div className="flex-1 overflow-y-auto p-4 bg-[var(--canvas)]">
+              <ReceiptPreview
+                data={buildReceiptPrintData({
+                  invoice: lastReceipt,
+                  org: activeOrg,
+                  branding: branding ?? DEFAULT_BRANDING,
+                  printerConfig: hardwareSettings.printer,
+                  language,
+                  banks: state.banks,
+                  isReprint: lastReceiptIsReprint,
+                  amountPaidMinorOverride: lastReceiptPaidOverride,
+                })}
+              />
             </div>
-            <div className="border-t border-[var(--border-hairline)] pt-3 space-y-1.5 text-xs">
-              <div className="flex justify-between font-bold text-sm">
-                <span>{isAr ? 'الإجمالي' : 'Total'}</span>
-                <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(lastReceipt.totalMinor)}</span>
-              </div>
-              {lastReceipt.contractSnapshot && (
-                <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 space-y-1 mt-2">
-                  <div className="font-semibold text-[var(--accent)]">
-                    {isAr ? lastReceipt.contractSnapshot.institutionNameAr : lastReceipt.contractSnapshot.institutionNameEn} (v{lastReceipt.contractSnapshot.ruleVersion})
-                  </div>
-                  <div>{isAr ? 'المستفيد:' : 'Beneficiary:'} {lastReceipt.contractSnapshot.beneficiaryName} ({lastReceipt.contractSnapshot.beneficiaryCode})</div>
-                  {lastReceipt.contractSnapshot.prescriptionNo && (
-                    <div className="font-mono" dir="ltr">Rx: {lastReceipt.contractSnapshot.prescriptionNo}</div>
-                  )}
-                  <div className="flex justify-between">
-                    <span>{isAr ? 'مدفوع المريض:' : 'Patient Paid:'}</span>
-                    <span className="font-mono font-bold" dir="ltr">{formatMoneyMinor(lastReceipt.contractSnapshot.patientContributionMinor)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>{isAr ? 'مطالبة المؤسسة:' : 'Institution Claim:'}</span>
-                    <span className="font-mono font-bold text-[var(--accent)]" dir="ltr">{formatMoneyMinor(lastReceipt.contractSnapshot.institutionContributionMinor)}</span>
-                  </div>
+
+            <div className="px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--surface)] space-y-2.5">
+              {printStatus && (
+                <div
+                  className={`rounded border px-3 py-1.5 text-[11px] font-medium ${
+                    printStatus.ok
+                      ? 'border-[#16A34A]/35 bg-[#16A34A]/10 text-[#15803D] dark:text-[#4ADE80]'
+                      : 'border-[#D97706]/35 bg-[#D97706]/10 text-[#92400E] dark:text-[#FBBF24]'
+                  }`}
+                >
+                  {printStatus.text}
                 </div>
               )}
-            </div>
-            <div className="text-[11px] text-[var(--text-muted)] text-center">
-              {isAr ? 'تم خصم التشغيلة بآلية FEFO وترحيل قيد مزدوج متوازن وحفظ حدث مزامنة.' : 'Batch deducted via FEFO, balanced GL journal posted, sync event queued.'}
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="h-9 px-3 rounded-md border border-[var(--border-hairline)] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                {isAr ? 'طباعة' : 'Print'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setLastReceipt(null)}
-                className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer"
-              >
-                {isAr ? 'إغلاق' : 'Close'}
-              </button>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isPrinting}
+                    onClick={() => {
+                      const treatAsReprint = lastReceiptIsReprint || lastReceiptPrintedOnce;
+                      setLastReceiptPrintedOnce(true);
+                      if (treatAsReprint) setLastReceiptIsReprint(true);
+                      void runReceiptPrint(lastReceipt, {
+                        isReprint: treatAsReprint,
+                        currentState: state,
+                        paidOverride: lastReceiptPaidOverride,
+                      });
+                    }}
+                    className="h-9 px-3 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white dark:text-[#0B1117] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    {isPrinting
+                      ? isAr ? 'جارٍ الطباعة...' : 'Printing...'
+                      : isAr ? 'طباعة الإيصال' : 'Print Receipt'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="h-9 px-2.5 rounded-md border border-[var(--border-hairline)] text-xs font-medium cursor-pointer"
+                    title={isAr ? 'طباعة المتصفح الاحتياطية' : 'Browser print fallback'}
+                  >
+                    {isAr ? 'المتصفح' : 'Browser'}
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLastReceipt(null);
+                      setPrintStatus(null);
+                      setLastReceiptIsReprint(false);
+                    }}
+                    className="h-9 px-3 rounded-md border border-[var(--border-hairline)] text-xs font-medium cursor-pointer"
+                  >
+                    {isAr ? 'إتمام البيع' : 'Complete Sale'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLastReceipt(null);
+                      setPrintStatus(null);
+                      setLastReceiptIsReprint(false);
+                      setCart([]);
+                      setQuery('');
+                      setError(null);
+                      setUnknownBarcode(null);
+                      setTimeout(() => searchInputRef.current?.focus(), 40);
+                    }}
+                    className="h-9 px-3 rounded-md border border-[var(--accent)] text-[var(--accent)] text-xs font-semibold cursor-pointer"
+                  >
+                    {isAr ? 'بيع جديد' : 'New Sale'}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>

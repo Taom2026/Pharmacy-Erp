@@ -1,11 +1,15 @@
 import { useState } from 'react';
-import { Activity, Download, FileCheck2, GitBranch, HardDrive, Keyboard, Lock, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload, Users } from 'lucide-react';
+import { Activity, Barcode, Download, FileCheck2, GitBranch, HardDrive, Keyboard, Lock, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload, Users } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
+import { BarcodeScannerSettings } from './BarcodeScannerSettings';
 import { CloudUpdatesCard } from './CloudUpdatesCard';
 import { MedicalContractsSettingsPanel } from './MedicalContractsSettingsPanel';
+import { PrinterSettings } from './PrinterSettings';
 import { UserManagementPanel } from './UserManagementPanel';
 import { StoredAdminAccount } from '../../store/adminAuthStore';
-import { PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../../store/brandingStore';
+import { DEFAULT_BRANDING, PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../../store/brandingStore';
+import { loadHardwareSettings } from '../../store/hardwareStore';
+import { HardwareSettings } from '../../types/hardware';
 import {
   formatMoneyMinor,
   generateCsvDownload,
@@ -26,6 +30,7 @@ import {
   verifyAuditChain,
 } from '../../store/erpStore';
 import { canAccessAuditLog } from '../../store/permissions';
+import { getPaymentMethodLabel } from '../../store/paymentsHelper';
 import { ErpState, Language, PermissionId, Theme } from '../../types/erp';
 
 interface ReportsProps {
@@ -151,11 +156,56 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
   });
   const maxBranchSales = Math.max(1, ...branchSalesTotals.map((x) => x.totalMinor));
   const totalSalesAllMinor = orgSales.reduce((s, inv) => s + inv.totalMinor, 0);
-  const paymentBreakdown = (['cash', 'bank', 'credit'] as const).map((method) => {
-    const list = orgSales.filter((s) => s.paymentMethod === method);
-    const totalMinor = list.reduce((s, inv) => s + inv.totalMinor, 0);
-    return { method, count: list.length, totalMinor };
-  });
+  const methodAgg: Record<'cash' | 'bank' | 'credit', { count: number; totalMinor: number }> = {
+    cash: { count: 0, totalMinor: 0 },
+    bank: { count: 0, totalMinor: 0 },
+    credit: { count: 0, totalMinor: 0 },
+  };
+  const bankAggMap = new Map<string, { bankName: string; count: number; totalMinor: number }>();
+  for (const inv of orgSales) {
+    const activeEntries = (inv.payments ?? []).filter((p) => p.status !== 'reversed');
+    if (activeEntries.length > 0) {
+      const seenMethods = new Set<'cash' | 'bank' | 'credit'>();
+      for (const p of activeEntries) {
+        methodAgg[p.paymentMethod].totalMinor += p.amountMinor;
+        if (!seenMethods.has(p.paymentMethod)) {
+          methodAgg[p.paymentMethod].count += 1;
+          seenMethods.add(p.paymentMethod);
+        }
+        if (p.paymentMethod === 'bank') {
+          const key = p.bankId ?? 'unspecified';
+          const bankName =
+            p.bankNameSnapshot ||
+            (p.bankId ? state.banks.find((b) => b.id === p.bankId)?.bankName : undefined) ||
+            (isAr ? 'بنك غير محدد' : 'Unspecified Bank');
+          const prev = bankAggMap.get(key) ?? { bankName, count: 0, totalMinor: 0 };
+          prev.count += 1;
+          prev.totalMinor += p.amountMinor;
+          bankAggMap.set(key, prev);
+        }
+      }
+    } else {
+      const amt = inv.contractSnapshot ? inv.contractSnapshot.patientContributionMinor : inv.totalMinor;
+      methodAgg[inv.paymentMethod].count += 1;
+      methodAgg[inv.paymentMethod].totalMinor += amt;
+      if (inv.paymentMethod === 'bank' && inv.bankId) {
+        const bankName =
+          state.banks.find((b) => b.id === inv.bankId)?.bankName ||
+          (isAr ? 'بنك غير محدد' : 'Unspecified Bank');
+        const prev = bankAggMap.get(inv.bankId) ?? { bankName, count: 0, totalMinor: 0 };
+        prev.count += 1;
+        prev.totalMinor += amt;
+        bankAggMap.set(inv.bankId, prev);
+      }
+    }
+  }
+  const paymentBreakdown = (['cash', 'bank', 'credit'] as const).map((method) => ({
+    method,
+    count: methodAgg[method].count,
+    totalMinor: methodAgg[method].totalMinor,
+  }));
+  const bankBreakdown = Array.from(bankAggMap.values()).sort((a, b) => b.totalMinor - a.totalMinor);
+  const paymentTotalsAllMinor = paymentBreakdown.reduce((s, p) => s + p.totalMinor, 0) || totalSalesAllMinor;
   const topProductsMap = new Map<string, { name: string; qty: number; revenueMinor: number }>();
   for (const inv of orgSales) {
     for (const line of inv.lines) {
@@ -592,8 +642,8 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
               <h2 className="text-sm font-semibold">{isAr ? 'توزيع طرق الدفع' : 'Payment Method Breakdown'}</h2>
               <div className="space-y-3 text-xs">
                 {paymentBreakdown.map((pm) => {
-                  const share = totalSalesAllMinor > 0 ? Math.round((pm.totalMinor / totalSalesAllMinor) * 100) : 0;
-                  const label = pm.method === 'cash' ? (isAr ? 'نقدي (Cash)' : 'Cash') : pm.method === 'bank' ? (isAr ? 'تحويل بنكي (Bank)' : 'Bank') : (isAr ? 'آجل (Credit)' : 'Credit');
+                  const share = paymentTotalsAllMinor > 0 ? Math.round((pm.totalMinor / paymentTotalsAllMinor) * 100) : 0;
+                  const label = getPaymentMethodLabel(pm.method, language);
                   return (
                     <div key={pm.method} className="space-y-1">
                       <div className="flex justify-between">
@@ -606,6 +656,19 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
                     </div>
                   );
                 })}
+                {bankBreakdown.length > 0 && (
+                  <div className="pt-2.5 mt-2.5 border-t border-[var(--border-hairline)] space-y-2">
+                    <div className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                      {isAr ? 'تفصيل مدفوعات "بنكي" حسب البنك' : 'Bank Breakdown'}
+                    </div>
+                    {bankBreakdown.map((bk) => (
+                      <div key={bk.bankName} className="flex justify-between text-[11px]">
+                        <span>{bk.bankName} ({bk.count})</span>
+                        <span className="font-mono tabular-nums font-semibold" dir="ltr">{formatMoneyMinor(bk.totalMinor)}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -791,7 +854,9 @@ export function SettingsView({
   const canViewAudit = canAccessAuditLog(permissions, isSystemAdmin);
   const canViewContracts = isSystemAdmin || permissions.has('contracts.view') || permissions.has('contracts.manage_rules');
 
-  const [section, setSection] = useState<'general' | 'contracts' | 'users' | 'security'>('general');
+  const [section, setSection] = useState<'general' | 'hardware' | 'contracts' | 'users' | 'security'>('general');
+  const [hardwareSubTab, setHardwareSubTab] = useState<'printer' | 'scanner'>('printer');
+  const [hardwareSettings, setHardwareSettings] = useState<HardwareSettings>(() => loadHardwareSettings());
   const [branchModeBusy, setBranchModeBusy] = useState(false);
   const [branchModeMsg, setBranchModeMsg] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -828,7 +893,7 @@ export function SettingsView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `pharmacy_erp_backup_v0.4.4_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `pharmacy_erp_backup_v0.4.5_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -878,6 +943,18 @@ export function SettingsView({
           <GitBranch className="w-3.5 h-3.5" />
           <span>{isAr ? 'الإعدادات العامة والوحدات' : 'General & Features'}</span>
         </button>
+        <button
+          type="button"
+          onClick={() => setSection('hardware')}
+          className={`h-9 px-3.5 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            section === 'hardware'
+              ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <Printer className="w-3.5 h-3.5" />
+          <span>{isAr ? 'الأجهزة والطابعات' : 'Hardware'}</span>
+        </button>
         {canViewContracts && (
           <button
             type="button"
@@ -921,6 +998,55 @@ export function SettingsView({
           </button>
         )}
       </div>
+
+      {/* HARDWARE TAB (RECEIPT PRINTER & BARCODE SCANNER) */}
+      {section === 'hardware' && (
+        <div className="space-y-4">
+          <div className="inline-flex rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-1 gap-1 text-xs">
+            <button
+              type="button"
+              onClick={() => setHardwareSubTab('printer')}
+              className={`h-8 px-3 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer ${
+                hardwareSubTab === 'printer'
+                  ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+                  : 'text-[var(--text-secondary)]'
+              }`}
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>{isAr ? 'طابعة الإيصالات (XP-851)' : 'Receipt Printer (XP-851)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setHardwareSubTab('scanner')}
+              className={`h-8 px-3 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer ${
+                hardwareSubTab === 'scanner'
+                  ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+                  : 'text-[var(--text-secondary)]'
+              }`}
+            >
+              <Barcode className="w-3.5 h-3.5" />
+              <span>{isAr ? 'قارئ الباركود (USB HID)' : 'Barcode Scanner (USB HID)'}</span>
+            </button>
+          </div>
+
+          {hardwareSubTab === 'printer' ? (
+            <PrinterSettings
+              language={language}
+              org={state.organizations.find((o) => o.id === orgId)}
+              branding={branding ?? DEFAULT_BRANDING}
+              settings={hardwareSettings}
+              onSaveSettings={setHardwareSettings}
+            />
+          ) : (
+            <BarcodeScannerSettings
+              language={language}
+              products={state.products.filter((p) => p.orgId === orgId)}
+              settings={hardwareSettings}
+              onSaveSettings={setHardwareSettings}
+            />
+          )}
+        </div>
+      )}
 
       {/* MEDICAL CONTRACTS TAB */}
       {section === 'contracts' && canViewContracts && (
@@ -1163,11 +1289,11 @@ export function SettingsView({
           <div className="pt-2 text-xs text-[var(--text-muted)] leading-relaxed">
             {isNativeTauriRuntime()
               ? isAr
-                ? 'الإصدار v0.4.4 · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0004).'
-                : 'v0.4.4 · Runtime: Native Tauri v2 + SQLite WAL (Migration 0004).'
+                ? 'الإصدار v0.4.5 · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0004).'
+                : 'v0.4.5 · Runtime: Native Tauri v2 + SQLite WAL (Migration 0004).'
               : isAr
-                ? 'الإصدار v0.4.4 · معاينة ويب على مخزن محلي تجريبي. ملفات Windows (src-tauri/ مع الترحيل 0004) وهيكلة الخادم السحابي (services/cloud-api/ مع Dockerfile وdocker-compose.yml) جاهزة للبناء والنشر خارج بيئة المعاينة.'
-                : 'v0.4.4 · Web Preview on local sandbox store. Native Windows files (src-tauri/ w/ migration 0004) and Cloud API scaffold (services/cloud-api/ w/ Dockerfile & docker-compose.yml) are packaged for external build/deployment.'}
+                ? 'الإصدار v0.4.5 · معاينة ويب على مخزن محلي تجريبي. ملفات Windows (src-tauri/ مع الترحيل 0004) وهيكلة الخادم السحابي (services/cloud-api/ مع Dockerfile وdocker-compose.yml) جاهزة للبناء والنشر خارج بيئة المعاينة.'
+                : 'v0.4.5 · Web Preview on local sandbox store. Native Windows files (src-tauri/ w/ migration 0004) and Cloud API scaffold (services/cloud-api/ w/ Dockerfile & docker-compose.yml) are packaged for external build/deployment.'}
           </div>
         </section>
 

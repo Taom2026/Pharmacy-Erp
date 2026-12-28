@@ -113,7 +113,6 @@ export function MedicalContractsSettingsPanel({
   const [instReqName, setInstReqName] = useState(true);
   const [instReqType, setInstReqType] = useState(false);
   const [instReqRel, setInstReqRel] = useState(false);
-  const [instReqRx, setInstReqRx] = useState(false);
   const [instNotes, setInstNotes] = useState('');
   const [instAttachNote, setInstAttachNote] = useState('');
 
@@ -173,7 +172,6 @@ export function MedicalContractsSettingsPanel({
     setInstReqName(true);
     setInstReqType(false);
     setInstReqRel(false);
-    setInstReqRx(false);
     setInstNotes('');
     setInstAttachNote('');
     setFeedback(null);
@@ -197,7 +195,6 @@ export function MedicalContractsSettingsPanel({
     setInstReqName(inst.requiresBeneficiaryName);
     setInstReqType(inst.requiresBeneficiaryType);
     setInstReqRel(inst.requiresRelationship);
-    setInstReqRx(inst.requiresPrescriptionNo);
     setInstNotes(inst.notes ?? '');
     setInstAttachNote(inst.attachmentNote ?? '');
     setFeedback(null);
@@ -226,7 +223,7 @@ export function MedicalContractsSettingsPanel({
         requiresBeneficiaryName: instReqName,
         requiresBeneficiaryType: instReqType,
         requiresRelationship: instReqRel,
-        requiresPrescriptionNo: instReqRx,
+        requiresPrescriptionNo: false,
         claimsCycleDays: Number(instCycleDays) || 30,
         claimsContact: instContact,
         notes: instNotes,
@@ -516,10 +513,6 @@ export function MedicalContractsSettingsPanel({
                     <strong>{isAr ? 'حقل صلة القرابة:' : 'Relationship Field:'}</strong>{' '}
                     {selectedInst.requiresRelationship ? (isAr ? 'مطلوب في الكاشير' : 'Required at POS') : (isAr ? 'غير مطلوب' : 'Not required')}
                   </span>
-                  <span>
-                    <strong>{isAr ? 'رقم الوصفة:' : 'Prescription No:'}</strong>{' '}
-                    {selectedInst.requiresPrescriptionNo ? (isAr ? 'إلزامي' : 'Required') : (isAr ? 'اختياري' : 'Optional')}
-                  </span>
                 </div>
                 {selectedInst.notes && (
                   <p className="text-xs text-[var(--text-muted)] leading-relaxed">{selectedInst.notes}</p>
@@ -759,7 +752,6 @@ export function MedicalContractsSettingsPanel({
                 { label: isAr ? 'اسم المستفيد إلزامي' : 'Require Beneficiary Name', checked: instReqName, set: setInstReqName },
                 { label: isAr ? 'نوع المستفيد إلزامي' : 'Require Beneficiary Type', checked: instReqType, set: setInstReqType },
                 { label: isAr ? 'صلة القرابة (نفس الشخص/قريب)' : 'Require Relationship Field', checked: instReqRel, set: setInstReqRel },
-                { label: isAr ? 'رقم الوصفة الطبية إلزامي' : 'Require Prescription No.', checked: instReqRx, set: setInstReqRx },
                 { label: isAr ? 'السماح بخصومات العملاء' : 'Allow Customer Discounts', checked: instAllowDisc, set: setInstAllowDisc },
               ].map((opt) => (
                 <label key={opt.label} className="flex items-center gap-2 cursor-pointer">

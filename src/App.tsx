@@ -588,7 +588,7 @@ export default function App() {
         <TitleBar
           t={{
             ...t,
-            phaseTag: isAr ? 'الإصدار الاحترافي الآمن · v0.4.4' : 'Hardened Professional Suite · v0.4.4',
+            phaseTag: isAr ? 'الإصدار الاحترافي الآمن · v0.4.5' : 'Hardened Professional Suite · v0.4.5',
           }}
           branding={branding}
           brandTitle={resolveBrandName(branding, org, language)}
@@ -644,7 +644,9 @@ export default function App() {
                 {effectiveModule === 'products' && <ProductsView {...sharedProps} />}
                 {effectiveModule === 'inventory' && <InventoryView {...sharedProps} />}
                 {effectiveModule === 'purchasing' && <PurchasingView {...sharedProps} />}
-                {effectiveModule === 'sales_pos' && <PosSalesView {...sharedProps} />}
+                {effectiveModule === 'sales_pos' && (
+                  <PosSalesView {...sharedProps} branding={branding} />
+                )}
                 {effectiveModule === 'customers' && <CustomersView {...sharedProps} />}
                 {effectiveModule === 'suppliers' && <SuppliersView {...sharedProps} />}
                 {effectiveModule === 'prescriptions' && <PrescriptionsView {...sharedProps} />}

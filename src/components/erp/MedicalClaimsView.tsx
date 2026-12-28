@@ -21,6 +21,7 @@ import {
 } from '../../store/erpStore';
 import { parseDecimalToMinor } from '../../store/medicalContractsEngine';
 import { MEDICAL_RECEIVABLE_GL_CODE } from '../../store/medicalContractsSeed';
+import { BANK_PAYMENT_LABEL_AR, getActiveOrgBanks, getPaymentMethodLabel } from '../../store/paymentsHelper';
 import {
   ErpState,
   Language,
@@ -97,10 +98,13 @@ export function MedicalClaimsView({
   const [submitRefNo, setSubmitRefNo] = useState('');
   const [submitNotes, setSubmitNotes] = useState('');
 
+  const activeBanks = useMemo(() => getActiveOrgBanks(state.banks, orgId), [state.banks, orgId]);
+
   // Payment modal
   const [payClaim, setPayClaim] = useState<MedicalClaim | null>(null);
   const [payAmount, setPayAmount] = useState('');
   const [payMethod, setPayMethod] = useState<'bank' | 'cash'>('bank');
+  const [payBankId, setPayBankId] = useState('');
   const [payRefNo, setPayRefNo] = useState('');
   const [payNotes, setPayNotes] = useState('');
 
@@ -206,6 +210,16 @@ export function MedicalClaimsView({
       setFeedback({ ok: false, text: isAr ? 'أدخل مبلغ سداد صحيحاً.' : 'Enter a valid payment amount.' });
       return;
     }
+    if (payMethod === 'bank' && !payBankId) {
+      setFeedback({
+        ok: false,
+        text:
+          activeBanks.length === 0
+            ? (isAr ? 'لا توجد بنوك نشطة مسجلة. يرجى إضافة بنك من إدارة الحسابات البنكية أولاً.' : 'No active banks found. Add a bank account first.')
+            : (isAr ? `يرجى اختيار البنك لإتمام الدفع عبر "${BANK_PAYMENT_LABEL_AR}".` : 'Please select a bank account.'),
+      });
+      return;
+    }
     const res = await recordInstitutionPayment(state, {
       orgId,
       branchId,
@@ -213,6 +227,7 @@ export function MedicalClaimsView({
       claimId: payClaim.id,
       amountMinor: amtMinor,
       method: payMethod,
+      bankId: payMethod === 'bank' ? payBankId : null,
       referenceNo: payRefNo,
       notes: payNotes,
       canRecordPayments: canPay,
@@ -224,6 +239,7 @@ export function MedicalClaimsView({
     onUpdateState(res.state);
     setPayClaim(null);
     setPayAmount('');
+    setPayBankId('');
     setPayRefNo('');
     setPayNotes('');
     setFeedback({
@@ -374,7 +390,7 @@ export function MedicalClaimsView({
                   onClick={() =>
                     generateCsvDownload(
                       `medical_claims_${dateFrom}_${dateTo}.csv`,
-                      ['Claim No', 'Receipt No', 'Date', 'Institution', 'Beneficiary', 'Code', 'Rx No', 'Total SDG', 'Patient SDG', 'Institution SDG', 'Paid SDG', 'Rejected SDG', 'Remaining SDG', 'Status', 'Submission Ref'],
+                      ['Claim No', 'Receipt No', 'Date', 'Institution', 'Beneficiary', 'Code', 'Total SDG', 'Patient SDG', 'Institution SDG', 'Paid SDG', 'Rejected SDG', 'Remaining SDG', 'Status', 'Submission Ref'],
                       filteredClaims.map((c) => [
                         c.claimNumber,
                         c.receiptNo,
@@ -382,7 +398,6 @@ export function MedicalClaimsView({
                         c.institutionNameSnapshotEn,
                         c.beneficiaryName,
                         c.beneficiaryCode,
-                        c.prescriptionNo,
                         (c.invoiceTotalMinor / 100).toFixed(2),
                         (c.patientShareMinor / 100).toFixed(2),
                         (c.institutionShareMinor / 100).toFixed(2),
@@ -444,7 +459,7 @@ export function MedicalClaimsView({
                       <td className="py-2.5 px-3">
                         <div>{claim.beneficiaryName}</div>
                         <div className="text-[11px] font-mono text-[var(--text-muted)]" dir="ltr">
-                          {claim.beneficiaryCode}{claim.prescriptionNo ? ` · Rx ${claim.prescriptionNo}` : ''}
+                          {claim.beneficiaryCode}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 font-mono tabular-nums text-end font-semibold" dir="ltr">
@@ -538,14 +553,13 @@ export function MedicalClaimsView({
                     onClick={() =>
                       generateCsvDownload(
                         `statement_${statement.contractNumber}_${statement.periodStart}_${statement.periodEnd}.csv`,
-                        ['Claim No', 'Receipt No', 'Date', 'Beneficiary', 'Code', 'Rx No', 'Total SDG', 'Patient Share SDG', 'Institution Share SDG', 'Paid SDG', 'Rejected SDG', 'Remaining SDG', 'Status'],
+                        ['Claim No', 'Receipt No', 'Date', 'Beneficiary', 'Code', 'Total SDG', 'Patient Share SDG', 'Institution Share SDG', 'Paid SDG', 'Rejected SDG', 'Remaining SDG', 'Status'],
                         statement.claims.map((c) => [
                           c.claimNumber,
                           c.receiptNo,
                           c.invoiceDate,
                           c.beneficiaryName,
                           c.beneficiaryCode,
-                          c.prescriptionNo,
                           (c.invoiceTotalMinor / 100).toFixed(2),
                           (c.patientShareMinor / 100).toFixed(2),
                           (c.institutionShareMinor / 100).toFixed(2),
@@ -708,15 +722,19 @@ export function MedicalClaimsView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-hairline)]">
-                  {payments.map((p) => (
-                    <tr key={p.id}>
-                      <td className="py-2 px-3 font-mono font-semibold" dir="ltr">{p.receiptNo}</td>
-                      <td className="py-2 px-3 font-mono" dir="ltr">{p.recordedAt.slice(0, 10)}</td>
-                      <td className="py-2 px-3 font-mono">{p.paymentMethod}</td>
-                      <td className="py-2 px-3 font-mono text-end font-semibold text-[#16A34A]" dir="ltr">{formatMoneyMinor(p.amountMinor)}</td>
-                      <td className="py-2 px-3 font-mono text-[var(--text-muted)]" dir="ltr">{p.referenceNo || '—'}</td>
-                    </tr>
-                  ))}
+                  {payments.map((p) => {
+                    const bName = p.bankId ? state.banks.find((b) => b.id === p.bankId)?.bankName : undefined;
+                    const methodLabel = getPaymentMethodLabel(p.paymentMethod, language);
+                    return (
+                      <tr key={p.id}>
+                        <td className="py-2 px-3 font-mono font-semibold" dir="ltr">{p.receiptNo}</td>
+                        <td className="py-2 px-3 font-mono" dir="ltr">{p.recordedAt.slice(0, 10)}</td>
+                        <td className="py-2 px-3">{bName ? `${methodLabel} — ${bName}` : methodLabel}</td>
+                        <td className="py-2 px-3 font-mono text-end font-semibold text-[#16A34A]" dir="ltr">{formatMoneyMinor(p.amountMinor)}</td>
+                        <td className="py-2 px-3 font-mono text-[var(--text-muted)]" dir="ltr">{p.referenceNo || '—'}</td>
+                      </tr>
+                    );
+                  })}
                   {payments.length === 0 && (
                     <tr><td colSpan={5} className="py-8 text-center text-[var(--text-muted)]">{isAr ? 'لا توجد دفعات مسجلة بعد.' : 'No payments recorded yet.'}</td></tr>
                   )}
@@ -766,13 +784,47 @@ export function MedicalClaimsView({
             </label>
             <label className="block space-y-1">
               <span>{isAr ? 'طريقة التحصيل' : 'Payment Method'}</span>
-              <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as 'bank' | 'cash')} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
-                <option value="bank">{isAr ? 'تحويل بنكي (GL 1020)' : 'Bank Transfer (GL 1020)'}</option>
+              <select
+                value={payMethod}
+                onChange={(e) => {
+                  const m = e.target.value as 'bank' | 'cash';
+                  setPayMethod(m);
+                  if (m === 'cash') setPayBankId('');
+                }}
+                className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+              >
+                <option value="bank">{isAr ? `${BANK_PAYMENT_LABEL_AR} (GL 1020)` : 'Bank (GL 1020)'}</option>
                 <option value="cash">{isAr ? 'نقدي (GL 1010)' : 'Cashbox (GL 1010)'}</option>
               </select>
             </label>
+            {payMethod === 'bank' && (
+              <label className="block space-y-1">
+                <span>{isAr ? 'اختر البنك *' : 'Select Bank *'}</span>
+                {activeBanks.length === 0 ? (
+                  <div className="p-2.5 rounded border border-[#DC2626]/40 bg-[#DC2626]/5 text-[#DC2626] text-[11px]">
+                    {isAr
+                      ? 'لا توجد بنوك نشطة مسجلة. يرجى إضافة بنك من إدارة الحسابات البنكية أولاً.'
+                      : 'No active banks found. Please add an active bank in Bank Accounts first.'}
+                  </div>
+                ) : (
+                  <select
+                    required
+                    value={payBankId}
+                    onChange={(e) => setPayBankId(e.target.value)}
+                    className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+                  >
+                    <option value="">{isAr ? 'اختر البنك' : 'Select Bank'}</option>
+                    {activeBanks.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.bankName} ({b.currency})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </label>
+            )}
             <label className="block space-y-1">
-              <span>{isAr ? 'رقم الحوالة / المرجع' : 'Bank / Cheque Reference'}</span>
+              <span>{isAr ? 'رقم الحوالة / المرجع (اختياري)' : 'Bank / Cheque Reference (optional)'}</span>
               <input value={payRefNo} onChange={(e) => setPayRefNo(e.target.value)} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
             </label>
             <label className="block space-y-1">
@@ -781,7 +833,14 @@ export function MedicalClaimsView({
             </label>
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setPayClaim(null)} className="h-9 px-3 rounded border border-[var(--border-hairline)] cursor-pointer">{isAr ? 'إلغاء' : 'Cancel'}</button>
-              <button type="button" onClick={() => void handleRecordPayment()} className="h-9 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'ترحيل السداد' : 'Post Receipt'}</button>
+              <button
+                type="button"
+                disabled={payMethod === 'bank' && (activeBanks.length === 0 || !payBankId)}
+                onClick={() => void handleRecordPayment()}
+                className="h-9 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {isAr ? 'ترحيل السداد' : 'Post Receipt'}
+              </button>
             </div>
           </div>
         </div>

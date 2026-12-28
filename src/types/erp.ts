@@ -214,6 +214,17 @@ export interface Product {
   category: string;
   unit: string;
   barcode: string;
+  /** Optional alternative, outer-pack, or unit barcodes mapped to the same product. */
+  altBarcodes?: string[];
+  /** Optional internal pharmacy lookup code. */
+  internalCode?: string;
+  /** Optional package/selling units with dedicated barcodes and prices. */
+  packageUnits?: {
+    name: string;
+    barcode: string;
+    multiplier: number;
+    salePriceMinor: number;
+  }[];
   salePriceMinor: number;
   costPriceMinor: number;
   reorderLevel: number;
@@ -308,6 +319,26 @@ export interface SaleInvoiceLine {
   lineTotalMinor: number;
 }
 
+export type InvoicePaymentMethod = 'cash' | 'bank' | 'credit';
+export type InvoicePaymentStatus = 'posted' | 'reversed' | 'cancelled';
+
+export interface InvoicePaymentEntry {
+  id: string;
+  invoiceId: string;
+  orgId: string;
+  branchId: string;
+  paymentMethod: InvoicePaymentMethod;
+  /** Nullable for non-bank methods (cash / credit). References BankAccount.id. */
+  bankId: string | null;
+  bankNameSnapshot?: string | null;
+  amountMinor: number;
+  currency: 'SDG';
+  referenceNo?: string | null;
+  paymentDate: string;
+  createdBy: string;
+  status: InvoicePaymentStatus;
+}
+
 export interface SaleInvoice {
   id: string;
   orgId: string;
@@ -315,7 +346,12 @@ export interface SaleInvoice {
   receiptNo: string;
   customerId: string | null;
   customerName: string;
-  paymentMethod: 'cash' | 'bank' | 'credit';
+  paymentMethod: InvoicePaymentMethod;
+  /** Nullable FK to BankAccount.id when paid via single bank payment. */
+  bankId?: string | null;
+  bankReferenceNo?: string | null;
+  /** Structured payment entries supporting cash, single bank, mixed, and multi-bank payments. */
+  payments?: InvoicePaymentEntry[];
   invoiceType?: 'cash' | 'medical_contract';
   subtotalMinor?: number;
   discountMinor?: number;
@@ -408,7 +444,8 @@ export interface ContractInvoiceSnapshot {
   beneficiaryName: string;
   beneficiaryType: BeneficiaryType;
   relationship: 'same_person' | 'first_degree_relative' | null;
-  prescriptionNo: string;
+  /** Deprecated — kept optional only for reading historical finalized snapshots. */
+  prescriptionNo?: string;
   originalSubtotalMinor: number;
   appliedDiscountMinor: number;
   eligibleInvoiceMinor: number;
@@ -449,7 +486,8 @@ export interface MedicalClaim {
   beneficiaryCode: string;
   beneficiaryName: string;
   beneficiaryType: BeneficiaryType;
-  prescriptionNo: string;
+  /** Deprecated — kept optional only for reading historical claims. */
+  prescriptionNo?: string;
   invoiceTotalMinor: number;
   patientShareMinor: number;
   institutionShareMinor: number;
@@ -494,6 +532,8 @@ export interface MedicalClaimPayment {
   claimId: string;
   amountMinor: number;
   paymentMethod: 'cash' | 'bank';
+  /** Nullable FK to BankAccount.id when paid via "بنكي". */
+  bankId?: string | null;
   referenceNo?: string;
   notes?: string;
   journalEntryId: string;
@@ -550,6 +590,8 @@ export interface BankAccount {
   accountNumber: string;
   currency: 'SDG' | 'USD' | 'SAR';
   glAccountId: string;
+  /** Defaults to true when omitted for backward compatibility with existing records. */
+  isActive?: boolean;
 }
 
 export interface AuditLogEntry {

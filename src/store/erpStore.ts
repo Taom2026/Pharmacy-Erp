@@ -33,12 +33,17 @@ import {
 import {
   BeneficiaryType,
   ContractInvoiceSnapshot,
+  InvoicePaymentEntry,
   MedicalClaim,
   MedicalClaimPayment,
   MedicalClaimSubmission,
   MedicalContractRule,
   MedicalInstitution,
 } from '../types/erp';
+import {
+  PaymentSplitInput,
+  validateAndResolvePayments,
+} from './paymentsHelper';
 import {
   calculateContractInvoice,
   computeClaimAfterPayment,
@@ -311,6 +316,9 @@ export async function postSaleTransaction(
     actor: string;
     customerId: string | null;
     paymentMethod: 'cash' | 'bank' | 'credit';
+    bankId?: string | null;
+    bankReferenceNo?: string | null;
+    payments?: PaymentSplitInput[];
     items: { productId: string; qty: number }[];
     prescriptionId?: string | null;
     invoiceType?: 'cash' | 'medical_contract';
@@ -339,7 +347,7 @@ export async function postSaleTransaction(
   if (input.customerId && !customer) {
     return { ok: false, error: 'Customer not found in this organization' };
   }
-  if (input.paymentMethod === 'credit' && !customer) {
+  if (input.paymentMethod === 'credit' && !customer && !(input.payments && input.payments.length > 0)) {
     return { ok: false, error: 'A valid organization customer is required for credit sales' };
   }
   if (input.prescriptionId) {
@@ -449,7 +457,6 @@ export async function postSaleTransaction(
       beneficiaryName: input.contract.beneficiaryName ?? '',
       beneficiaryType: input.contract.beneficiaryType ?? '',
       relationship: input.contract.relationship ?? null,
-      prescriptionNo: input.contract.prescriptionNo ?? '',
     });
     if (!benCheck.ok) {
       return { ok: false, error: benCheck.error };
@@ -493,7 +500,6 @@ export async function postSaleTransaction(
       beneficiaryName: input.contract.beneficiaryName.trim(),
       beneficiaryType: benCheck.beneficiaryType,
       relationship: benCheck.relationship,
-      prescriptionNo: (input.contract.prescriptionNo ?? '').trim(),
       originalSubtotalMinor: b.originalSubtotalMinor,
       appliedDiscountMinor: b.appliedDiscountMinor,
       eligibleInvoiceMinor: b.eligibleInvoiceMinor,
@@ -537,7 +543,6 @@ export async function postSaleTransaction(
         beneficiaryCode: contractSnapshot.beneficiaryCode,
         beneficiaryName: contractSnapshot.beneficiaryName,
         beneficiaryType: contractSnapshot.beneficiaryType,
-        prescriptionNo: contractSnapshot.prescriptionNo,
         invoiceTotalMinor: finalTotalMinor,
         patientShareMinor: patientChargeMinor,
         institutionShareMinor: institutionChargeMinor,
@@ -565,13 +570,42 @@ export async function postSaleTransaction(
     patientChargeMinor = finalTotalMinor;
   }
 
-  // Enforce customer credit limit on credit sales (only against patient's credit share)
+  // Validate and resolve single, mixed (cash + bank), or multi-bank payment lines
+  const paymentCheck = validateAndResolvePayments({
+    banks: state.banks,
+    orgId: input.orgId,
+    targetAmountMinor: patientChargeMinor,
+    hasCustomer: Boolean(customer),
+    defaultMethod: input.paymentMethod,
+    defaultBankId: input.bankId,
+    defaultReferenceNo: input.bankReferenceNo,
+    splits: input.payments,
+  });
+  if (!paymentCheck.ok) {
+    return { ok: false, error: paymentCheck.error };
+  }
+  const resolvedPayments = paymentCheck.lines;
+  const creditPaymentMinor = resolvedPayments
+    .filter((p) => p.paymentMethod === 'credit')
+    .reduce((sum, p) => sum + p.amountMinor, 0);
+  const actualPatientPaidMinor = resolvedPayments
+    .filter((p) => p.paymentMethod !== 'credit')
+    .reduce((sum, p) => sum + p.amountMinor, 0);
+
+  if (contractSnapshot) {
+    contractSnapshot.actualPatientPaymentMinor = actualPatientPaidMinor;
+    contractSnapshot.remainingPatientBalanceMinor = creditPaymentMinor;
+    if (resolvedPayments.length === 1) {
+      contractSnapshot.patientPaymentMethod = resolvedPayments[0].paymentMethod;
+    }
+  }
+
+  // Enforce customer credit limit on the exact credit portion (works for mixed payments too)
   if (
-    input.paymentMethod === 'credit' &&
-    patientChargeMinor > 0 &&
+    creditPaymentMinor > 0 &&
     customer &&
     customer.creditLimitMinor > 0 &&
-    customer.balanceMinor + patientChargeMinor > customer.creditLimitMinor
+    customer.balanceMinor + creditPaymentMinor > customer.creditLimitMinor
   ) {
     return {
       ok: false,
@@ -579,18 +613,63 @@ export async function postSaleTransaction(
     };
   }
 
-  // Build balanced double-entry journal (Revenue + COGS + optional Institutional Receivable 1120)
-  const debitAccCode =
-    input.paymentMethod === 'cash' ? '1010' : input.paymentMethod === 'bank' ? '1020' : '1100';
+  // Derive top-level summary paymentMethod without duplicating enum values
+  const distinctMethods = new Set(resolvedPayments.map((p) => p.paymentMethod));
+  const primaryPaymentMethod: 'cash' | 'bank' | 'credit' =
+    resolvedPayments.length === 1
+      ? resolvedPayments[0].paymentMethod
+      : distinctMethods.has('bank')
+        ? 'bank'
+        : distinctMethods.has('cash')
+          ? 'cash'
+          : input.paymentMethod;
+  const singleBankLine =
+    resolvedPayments.length === 1 && resolvedPayments[0].paymentMethod === 'bank'
+      ? resolvedPayments[0]
+      : null;
+
+  const paymentEntries: InvoicePaymentEntry[] = resolvedPayments.map((p) => ({
+    id: makeId('pay'),
+    orgId: input.orgId,
+    branchId: input.branchId,
+    invoiceId,
+    paymentMethod: p.paymentMethod,
+    bankId: p.bankId,
+    bankNameSnapshot: p.bankNameSnapshot,
+    amountMinor: p.amountMinor,
+    currency: 'SDG',
+    referenceNo: p.referenceNo,
+    paymentDate: createdAt,
+    createdBy: input.actor,
+    status: 'posted',
+  }));
+
+  // Build balanced double-entry journal (each bank payment debits its own bank.glAccountId, never cashbox 1010)
   const entryNo = `JE-2026-${String(state.journalSeq).padStart(4, '0')}`;
   const jeLines: JournalLine[] = [];
 
-  if (patientChargeMinor > 0) {
-    jeLines.push({
-      accountId: findAccountByCode(state, input.orgId, debitAccCode),
-      debitMinor: patientChargeMinor,
-      creditMinor: 0,
-    });
+  for (const p of resolvedPayments) {
+    if (p.amountMinor <= 0) continue;
+    if (p.paymentMethod === 'bank') {
+      const bankAccId = p.glAccountId || findAccountByCode(state, input.orgId, '1020');
+      jeLines.push({
+        accountId: bankAccId,
+        debitMinor: p.amountMinor,
+        creditMinor: 0,
+      });
+    } else if (p.paymentMethod === 'cash') {
+      jeLines.push({
+        accountId: findAccountByCode(state, input.orgId, '1010'),
+        debitMinor: p.amountMinor,
+        creditMinor: 0,
+      });
+    } else {
+      jeLines.push({
+        accountId: findAccountByCode(state, input.orgId, '1100'),
+        debitMinor: p.amountMinor,
+        creditMinor: 0,
+      });
+    }
   }
   if (institutionChargeMinor > 0) {
     const instGlCode =
@@ -628,7 +707,7 @@ export async function postSaleTransaction(
     date: createdAt.slice(0, 10),
     description: isContract && contractSnapshot
       ? `Contract Sale ${receiptNo} — ${contractSnapshot.institutionNameEn} (Pt ${(patientChargeMinor / 100).toFixed(2)} / Inst ${(institutionChargeMinor / 100).toFixed(2)})`
-      : `POS Receipt ${receiptNo} (${input.paymentMethod})`,
+      : `POS Receipt ${receiptNo} (${paymentEntries.length > 1 ? 'mixed' : primaryPaymentMethod})`,
     sourceType: 'sale',
     sourceId: receiptNo,
     status: 'posted',
@@ -646,7 +725,10 @@ export async function postSaleTransaction(
     customerName: isContract && contractSnapshot
       ? contractSnapshot.beneficiaryName
       : (customer?.fullName ?? 'عميل نقدي'),
-    paymentMethod: input.paymentMethod,
+    paymentMethod: primaryPaymentMethod,
+    bankId: singleBankLine?.bankId ?? null,
+    bankReferenceNo: singleBankLine?.referenceNo ?? null,
+    payments: paymentEntries,
     invoiceType: isContract ? 'medical_contract' : 'cash',
     subtotalMinor,
     discountMinor: appliedDiscountMinor,
@@ -660,10 +742,10 @@ export async function postSaleTransaction(
   };
 
   const updatedCustomers =
-    input.paymentMethod === 'credit' && input.customerId && patientChargeMinor > 0
+    creditPaymentMinor > 0 && input.customerId
       ? state.customers.map((c) =>
           c.id === input.customerId && c.orgId === input.orgId
-            ? { ...c, balanceMinor: c.balanceMinor + patientChargeMinor }
+            ? { ...c, balanceMinor: c.balanceMinor + creditPaymentMinor }
             : c
         )
       : state.customers;
@@ -676,6 +758,11 @@ export async function postSaleTransaction(
       )
     : state.prescriptions;
 
+  const paymentSummaryLabel =
+    paymentEntries.length > 1
+      ? `mixed:${paymentEntries.map((p) => `${p.paymentMethod}${p.bankId ? `(${p.bankId})` : ''}=${(p.amountMinor / 100).toFixed(2)}`).join('+')}`
+      : primaryPaymentMethod;
+
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
     orgId: input.orgId,
     branchId: input.branchId,
@@ -686,8 +773,8 @@ export async function postSaleTransaction(
     resourceType: 'sales_invoice',
     resourceId: receiptNo,
     summary: isContract && contractSnapshot
-      ? `Contract sale ${receiptNo} (${contractSnapshot.institutionCode}, rule v${contractSnapshot.ruleVersion}, total ${(finalTotalMinor / 100).toFixed(2)}, pt ${(patientChargeMinor / 100).toFixed(2)}, inst ${(institutionChargeMinor / 100).toFixed(2)} SDG${contractSnapshot.overridden ? `, OVERRIDE: ${contractSnapshot.overrideReason}` : ''})`
-      : `Posted sale ${receiptNo} (${(finalTotalMinor / 100).toFixed(2)} SDG, ${input.paymentMethod})`,
+      ? `Contract sale ${receiptNo} (${contractSnapshot.institutionCode}, rule v${contractSnapshot.ruleVersion}, total ${(finalTotalMinor / 100).toFixed(2)}, pt ${(patientChargeMinor / 100).toFixed(2)}, inst ${(institutionChargeMinor / 100).toFixed(2)} SDG, pay=${paymentSummaryLabel}${contractSnapshot.overridden ? `, OVERRIDE: ${contractSnapshot.overrideReason}` : ''})`
+      : `Posted sale ${receiptNo} (${(finalTotalMinor / 100).toFixed(2)} SDG, ${paymentSummaryLabel})`,
     eventType: isContract ? 'sale.contract_posted' : 'sale.posted',
   });
 
@@ -1362,24 +1449,72 @@ export async function postSalesReturn(
     };
   }
 
-  const creditAccCode =
-    inv.paymentMethod === 'cash' ? '1010' : inv.paymentMethod === 'bank' ? '1020' : '1100';
   const jeId = makeId('je');
   const entryNo = `JE-2026-${String(state.journalSeq).padStart(4, '0')}`;
   const lines: JournalLine[] = [
     { accountId: findAccountByCode(state, input.orgId, '4010'), debitMinor: inv.totalMinor, creditMinor: 0 },
   ];
-  if (inv.contractSnapshot) {
-    const ptShare = inv.contractSnapshot.patientContributionMinor;
-    const instShare = inv.contractSnapshot.institutionContributionMinor;
-    if (ptShare > 0) {
-      lines.push({ accountId: findAccountByCode(state, input.orgId, creditAccCode), debitMinor: 0, creditMinor: ptShare });
+
+  const activePaymentEntries = (inv.payments ?? []).filter((p) => p.status !== 'reversed');
+  let patientCreditReversal = 0;
+
+  if (activePaymentEntries.length > 0) {
+    // Reverse exact original payment entries (including each bank's GL account in multi-bank/mixed sales)
+    for (const p of activePaymentEntries) {
+      if (p.amountMinor <= 0) continue;
+      if (p.paymentMethod === 'bank') {
+        const bank = p.bankId ? state.banks.find((b) => b.id === p.bankId && b.orgId === input.orgId) : undefined;
+        lines.push({
+          accountId: bank?.glAccountId || findAccountByCode(state, input.orgId, '1020'),
+          debitMinor: 0,
+          creditMinor: p.amountMinor,
+        });
+      } else if (p.paymentMethod === 'cash') {
+        lines.push({
+          accountId: findAccountByCode(state, input.orgId, '1010'),
+          debitMinor: 0,
+          creditMinor: p.amountMinor,
+        });
+      } else {
+        patientCreditReversal += p.amountMinor;
+        lines.push({
+          accountId: findAccountByCode(state, input.orgId, '1100'),
+          debitMinor: 0,
+          creditMinor: p.amountMinor,
+        });
+      }
     }
-    if (instShare > 0) {
-      lines.push({ accountId: findAccountByCode(state, input.orgId, MEDICAL_RECEIVABLE_GL_CODE), debitMinor: 0, creditMinor: instShare });
+    if (inv.contractSnapshot && inv.contractSnapshot.institutionContributionMinor > 0) {
+      lines.push({
+        accountId: findAccountByCode(state, input.orgId, MEDICAL_RECEIVABLE_GL_CODE),
+        debitMinor: 0,
+        creditMinor: inv.contractSnapshot.institutionContributionMinor,
+      });
     }
   } else {
-    lines.push({ accountId: findAccountByCode(state, input.orgId, creditAccCode), debitMinor: 0, creditMinor: inv.totalMinor });
+    // Legacy invoices created before invoice.payments existed
+    const legacyBank = inv.bankId ? state.banks.find((b) => b.id === inv.bankId && b.orgId === input.orgId) : undefined;
+    const legacyAccountId =
+      inv.paymentMethod === 'cash'
+        ? findAccountByCode(state, input.orgId, '1010')
+        : inv.paymentMethod === 'bank'
+          ? (legacyBank?.glAccountId || findAccountByCode(state, input.orgId, '1020'))
+          : findAccountByCode(state, input.orgId, '1100');
+
+    if (inv.contractSnapshot) {
+      const ptShare = inv.contractSnapshot.patientContributionMinor;
+      const instShare = inv.contractSnapshot.institutionContributionMinor;
+      if (ptShare > 0) {
+        lines.push({ accountId: legacyAccountId, debitMinor: 0, creditMinor: ptShare });
+      }
+      if (instShare > 0) {
+        lines.push({ accountId: findAccountByCode(state, input.orgId, MEDICAL_RECEIVABLE_GL_CODE), debitMinor: 0, creditMinor: instShare });
+      }
+      if (inv.paymentMethod === 'credit') patientCreditReversal = ptShare;
+    } else {
+      lines.push({ accountId: legacyAccountId, debitMinor: 0, creditMinor: inv.totalMinor });
+      if (inv.paymentMethod === 'credit') patientCreditReversal = inv.totalMinor;
+    }
   }
   if (totalCostMinor > 0) {
     lines.push(
@@ -1416,11 +1551,8 @@ export async function postSalesReturn(
     createdAt,
   };
 
-  const patientCreditReversal = inv.contractSnapshot
-    ? inv.contractSnapshot.patientContributionMinor
-    : inv.totalMinor;
   const updatedCustomers =
-    inv.paymentMethod === 'credit' && inv.customerId && patientCreditReversal > 0
+    inv.customerId && patientCreditReversal > 0
       ? state.customers.map((c) =>
           c.id === inv.customerId && c.orgId === input.orgId
             ? { ...c, balanceMinor: Math.max(0, c.balanceMinor - patientCreditReversal) }
@@ -1428,13 +1560,17 @@ export async function postSalesReturn(
         )
       : state.customers;
 
-  const updatedSales = inv.contractSnapshot
-    ? state.sales.map((s) =>
-        s.id === inv.id && s.contractSnapshot
-          ? { ...s, contractSnapshot: { ...s.contractSnapshot, status: 'returned' as const } }
-          : s,
-      )
-    : state.sales;
+  // Preserve all payment entries permanently, marking them 'reversed' for audit trail
+  const updatedSales = state.sales.map((s) => {
+    if (s.id !== inv.id) return s;
+    return {
+      ...s,
+      payments: s.payments?.map((p) => ({ ...p, status: 'reversed' as const })),
+      contractSnapshot: s.contractSnapshot
+        ? { ...s.contractSnapshot, status: 'returned' as const }
+        : s.contractSnapshot,
+    };
+  });
 
   const updatedClaims = linkedClaim
     ? (state.medicalClaims ?? []).map((c) =>
@@ -2602,6 +2738,7 @@ export async function addBankAccount(
     accountNumber: input.accountNumber.trim(),
     currency: input.currency,
     glAccountId: findAccountByCode(state, input.orgId, '1020'),
+    isActive: true,
   };
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
     orgId: input.orgId,
@@ -2618,6 +2755,41 @@ export async function addBankAccount(
     state: {
       ...state,
       banks: [...state.banks, acct],
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function toggleBankAccountStatus(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    bankId: string;
+    isActive: boolean;
+  }
+): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
+  const bank = state.banks.find((b) => b.id === input.bankId && b.orgId === input.orgId);
+  if (!bank) return { ok: false, error: 'Bank account not found' };
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: input.isActive ? 'BANK_ACCOUNT_ACTIVATED' : 'BANK_ACCOUNT_DEACTIVATED',
+    resourceType: 'bank',
+    resourceId: bank.accountNumber,
+    summary: `${input.isActive ? 'Activated' : 'Deactivated'} bank account ${bank.bankName}`,
+    eventType: 'bank.status_updated',
+  });
+  return {
+    ok: true,
+    state: {
+      ...state,
+      banks: state.banks.map((b) =>
+        b.id === bank.id ? { ...b, isActive: input.isActive } : b
+      ),
       auditLogs: [audit, ...state.auditLogs],
       outbox: [outboxEvent, ...state.outbox],
     },
@@ -2916,7 +3088,7 @@ export async function upsertMedicalInstitution(
     requiresBeneficiaryName: Boolean(data.requiresBeneficiaryName),
     requiresBeneficiaryType: Boolean(data.requiresBeneficiaryType),
     requiresRelationship: Boolean(data.requiresRelationship),
-    requiresPrescriptionNo: Boolean(data.requiresPrescriptionNo),
+    requiresPrescriptionNo: false,
     claimsCycleDays: Math.round(data.claimsCycleDays),
     claimsContact: data.claimsContact?.trim() ?? '',
     notes: data.notes?.trim() ?? '',
@@ -3248,6 +3420,7 @@ export async function recordInstitutionPayment(
     claimId: string;
     amountMinor: number;
     method: 'cash' | 'bank';
+    bankId?: string | null;
     referenceNo?: string;
     notes?: string;
     canRecordPayments?: boolean;
@@ -3259,13 +3432,31 @@ export async function recordInstitutionPayment(
   const claim = (state.medicalClaims ?? []).find((c) => c.id === input.claimId && c.orgId === input.orgId);
   if (!claim) return { ok: false, error: 'Claim not found.' };
 
+  let selectedBank: BankAccount | undefined;
+  if (input.method === 'bank') {
+    const bankId = (input.bankId ?? '').trim();
+    if (!bankId) {
+      return { ok: false, error: 'يرجى اختيار البنك لإتمام الدفع عبر "بنكي".' };
+    }
+    selectedBank = state.banks.find((b) => b.id === bankId && b.orgId === input.orgId);
+    if (!selectedBank) {
+      return { ok: false, error: 'البنك المحدد غير موجود ضمن بنوك المؤسسة.' };
+    }
+    if (selectedBank.isActive === false) {
+      return { ok: false, error: `البنك "${selectedBank.bankName}" غير نشط.` };
+    }
+  }
+
   const calc = computeClaimAfterPayment(claim, input.amountMinor);
   if (!calc.ok) return { ok: false, error: calc.error };
 
   const nowIso = new Date().toISOString();
   const receiptNo = `MRV-${Date.now().toString().slice(-6)}`;
   const jeId = makeId('je');
-  const debitAccCode = input.method === 'cash' ? '1010' : '1020';
+  const debitAccountId =
+    input.method === 'cash'
+      ? findAccountByCode(state, input.orgId, '1010')
+      : (selectedBank?.glAccountId || findAccountByCode(state, input.orgId, '1020'));
   const instGlCode =
     (state.medicalInstitutions ?? []).find((i) => i.id === claim.institutionId)?.receivableGlCode ??
     MEDICAL_RECEIVABLE_GL_CODE;
@@ -3281,7 +3472,7 @@ export async function recordInstitutionPayment(
     sourceId: receiptNo,
     status: 'posted',
     lines: [
-      { accountId: findAccountByCode(state, input.orgId, debitAccCode), debitMinor: input.amountMinor, creditMinor: 0 },
+      { accountId: debitAccountId, debitMinor: input.amountMinor, creditMinor: 0 },
       { accountId: findAccountByCode(state, input.orgId, instGlCode), debitMinor: 0, creditMinor: input.amountMinor },
     ],
     createdBy: input.actor,
@@ -3297,6 +3488,7 @@ export async function recordInstitutionPayment(
     claimId: claim.id,
     amountMinor: input.amountMinor,
     paymentMethod: input.method,
+    bankId: selectedBank?.id ?? null,
     referenceNo: input.referenceNo?.trim() ?? '',
     notes: input.notes?.trim() ?? '',
     journalEntryId: jeId,
@@ -3520,3 +3712,108 @@ export function buildMonthlyInstitutionStatement(
     claims: periodClaims,
   };
 }
+
+/**
+ * Records a receipt reprint event in the tamper-evident audit chain (and native SQLite if in Tauri)
+ * without ever duplicating or altering the original finalized sale invoice.
+ */
+export async function recordReceiptReprintAudit(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    invoiceId: string;
+    receiptNo: string;
+    printerName: string;
+    transport: string;
+  },
+): Promise<ErpState> {
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'sale.receipt_reprinted',
+    resourceType: 'sale_invoice',
+    resourceId: input.invoiceId,
+    summary: `Reprinted receipt ${input.receiptNo} via ${input.transport}${input.printerName ? ` (${input.printerName})` : ''}`,
+    eventType: 'sale.receipt_reprinted',
+  });
+  return {
+    ...state,
+    auditLogs: [audit, ...state.auditLogs],
+    outbox: [outboxEvent, ...state.outbox],
+  };
+}
+
+/**
+ * Safely registers an additional/alternative barcode on an existing product without creating duplicates.
+ * Rejects barcodes already assigned to any other product in the same organization.
+ */
+export async function registerAltBarcodeForProduct(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    productId: string;
+    barcode: string;
+  },
+): Promise<{ ok: true; state: ErpState; product: Product } | { ok: false; error: string }> {
+  const cleaned = input.barcode.trim();
+  if (!cleaned || cleaned.length > 64) {
+    return { ok: false, error: 'الباركود غير صالح (1 إلى 64 حرفاً).' };
+  }
+  const needle = cleaned.toLowerCase();
+  const target = state.products.find((p) => p.id === input.productId && p.orgId === input.orgId);
+  if (!target) {
+    return { ok: false, error: 'الصنف المحدد غير موجود.' };
+  }
+
+  // Prevent duplicate barcode assignments across products in the same org
+  const conflict = state.products.find((p) => {
+    if (p.orgId !== input.orgId) return false;
+    if (p.barcode.trim().toLowerCase() === needle) return true;
+    if ((p.altBarcodes ?? []).some((b) => b.trim().toLowerCase() === needle)) return true;
+    if ((p.packageUnits ?? []).some((u) => u.barcode.trim().toLowerCase() === needle)) return true;
+    return false;
+  });
+  if (conflict) {
+    return {
+      ok: false,
+      error:
+        conflict.id === target.id
+          ? 'هذا الباركود مسجل مسبقاً لهذا الصنف.'
+          : `هذا الباركود مسجل مسبقاً لصنف آخر: ${conflict.tradeNameAr}`,
+    };
+  }
+
+  const updatedProduct: Product = {
+    ...target,
+    altBarcodes: [...(target.altBarcodes ?? []), cleaned],
+    version: target.version + 1,
+  };
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'product.alt_barcode_added',
+    resourceType: 'product',
+    resourceId: target.id,
+    summary: `Registered alt barcode ${cleaned} for ${target.tradeNameEn}`,
+    eventType: 'product.updated',
+  });
+
+  return {
+    ok: true,
+    product: updatedProduct,
+    state: {
+      ...state,
+      products: state.products.map((p) => (p.id === target.id ? updatedProduct : p)),
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+

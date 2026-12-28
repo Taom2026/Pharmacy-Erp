@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod db;
+pub mod hardware;
 
 use db::DatabaseState;
 use tauri::Manager;
@@ -37,6 +38,12 @@ pub fn run() {
             commands::db_backup_snapshot,
             commands::list_windows_printers,
             commands::get_app_info,
+            hardware::printer_commands::hardware_get_capabilities,
+            hardware::printer_commands::hardware_get_barcode_capabilities,
+            hardware::printer_commands::list_windows_printers_detailed,
+            hardware::printer_commands::test_printer_connection,
+            hardware::printer_commands::print_receipt_raster,
+            hardware::printer_commands::print_escpos_test_slip,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running Pharmacy Chain ERP desktop shell");
