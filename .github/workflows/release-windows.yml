@@ -6,7 +6,22 @@ on:
       - main
     tags:
       - "v*"
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
+    inputs:
+      bump_type:
+        description: "Version bump mode (auto bumps patch only if current version is already released)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - none
 
 permissions:
   contents: read
@@ -17,19 +32,21 @@ concurrency:
 
 jobs:
   check-release-needed:
-    name: Check If Release Tag Exists
+    name: Resolve Next Release Version
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[auto-release]')
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       should_release: ${{ steps.check.outputs.should_release }}
       version: ${{ steps.check.outputs.version }}
+      auto_bump: ${{ steps.check.outputs.auto_bump }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Determine whether to build and publish release
+      - name: Determine target release version
         id: check
         shell: bash
         env:
@@ -37,46 +54,87 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
+          BUMP_INPUT: ${{ inputs.bump_type || 'auto' }}
         run: |
-          VERSION=$(node -e "const fs = require('fs'); const cfg = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')); console.log(String(cfg.version || '').trim());")
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::Invalid version '${VERSION}' in src-tauri/tauri.conf.json"
+          CURRENT_VERSION=$(node -e "const fs = require('fs'); const cfg = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8')); console.log(String(cfg.version || '').trim());")
+          if [[ ! "$CURRENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid version '${CURRENT_VERSION}' in src-tauri/tauri.conf.json"
             exit 1
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ "$REF_TYPE" = "tag" ]; then
+          if [ "$REF_TYPE" = "tag" ]; then
             echo "should_release=true" >> "$GITHUB_OUTPUT"
-            echo "Release triggered by ${EVENT_NAME} (${REF_TYPE}) for v${VERSION}."
+            echo "version=${CURRENT_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "auto_bump=false" >> "$GITHUB_OUTPUT"
+            echo "Tag release requested for v${CURRENT_VERSION}."
             exit 0
           fi
 
+          # Check whether current version already has a published GitHub Release
           RESPONSE_FILE=$(mktemp)
           STATUS=$(curl -sS -o "$RESPONSE_FILE" -w "%{http_code}" \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
-            "https://api.github.com/repos/${REPO}/releases/tags/v${VERSION}")
+            "https://api.github.com/repos/${REPO}/releases/tags/v${CURRENT_VERSION}")
 
-          if [ "$STATUS" = "404" ]; then
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
-            echo "No GitHub Release found for v${VERSION}; will build and publish."
-          elif [ "$STATUS" = "200" ]; then
+          CURRENT_RELEASED="false"
+          if [ "$STATUS" = "200" ]; then
             IS_DRAFT=$(node -e "const fs = require('fs'); const d = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); console.log(d.draft === true ? 'true' : 'false');" "$RESPONSE_FILE")
-            if [ "$IS_DRAFT" = "true" ]; then
-              echo "should_release=true" >> "$GITHUB_OUTPUT"
-              echo "Release v${VERSION} is still a draft; will build and publish."
-            else
-              echo "should_release=false" >> "$GITHUB_OUTPUT"
-              echo "Published release v${VERSION} already exists; skipping Windows installer build."
+            if [ "$IS_DRAFT" = "false" ]; then
+              CURRENT_RELEASED="true"
             fi
-          else
-            echo "::error::GitHub API returned unexpected HTTP ${STATUS} checking release v${VERSION}"
+          elif [ "$STATUS" != "404" ]; then
+            echo "::error::GitHub API returned unexpected HTTP ${STATUS} checking release v${CURRENT_VERSION}"
             rm -f "$RESPONSE_FILE"
             exit 1
           fi
-
           rm -f "$RESPONSE_FILE"
+
+          # Read latest published release tag (if any) so auto-bump never collides
+          LATEST_FILE=$(mktemp)
+          LATEST_STATUS=$(curl -sS -o "$LATEST_FILE" -w "%{http_code}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/releases/latest")
+          LATEST_TAG=""
+          if [ "$LATEST_STATUS" = "200" ]; then
+            LATEST_TAG=$(node -e "const fs = require('fs'); const d = JSON.parse(fs.readFileSync(process.argv[1], 'utf8')); console.log(String(d.tag_name || '').replace(/^v/i, '').trim());" "$LATEST_FILE")
+          fi
+          rm -f "$LATEST_FILE"
+
+          if [ "$BUMP_INPUT" = "patch" ] || [ "$BUMP_INPUT" = "minor" ] || [ "$BUMP_INPUT" = "major" ]; then
+            if [ -n "$LATEST_TAG" ]; then
+              NEXT_VERSION=$(node scripts/bump-version.mjs "$BUMP_INPUT" --min-base "$LATEST_TAG" --dry-run)
+            else
+              NEXT_VERSION=$(node scripts/bump-version.mjs "$BUMP_INPUT" --dry-run)
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "auto_bump=true" >> "$GITHUB_OUTPUT"
+            echo "Explicit ${BUMP_INPUT} bump selected: v${CURRENT_VERSION} -> v${NEXT_VERSION}."
+          elif [ "$CURRENT_RELEASED" = "false" ]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${CURRENT_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "auto_bump=false" >> "$GITHUB_OUTPUT"
+            echo "No published release found for v${CURRENT_VERSION}; will build and publish v${CURRENT_VERSION}."
+          elif [ "$BUMP_INPUT" = "none" ]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "version=${CURRENT_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "auto_bump=false" >> "$GITHUB_OUTPUT"
+            echo "v${CURRENT_VERSION} already published and bump_type=none; skipping."
+          else
+            if [ -n "$LATEST_TAG" ]; then
+              NEXT_VERSION=$(node scripts/bump-version.mjs patch --min-base "$LATEST_TAG" --dry-run)
+            else
+              NEXT_VERSION=$(node scripts/bump-version.mjs patch --dry-run)
+            fi
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+            echo "auto_bump=true" >> "$GITHUB_OUTPUT"
+            echo "v${CURRENT_VERSION} already published; auto-bumping to v${NEXT_VERSION}."
+          fi
 
   build-windows-installer:
     name: Build NSIS & MSI (Windows 10/11)
@@ -87,6 +145,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -94,6 +154,13 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
+      - name: Apply automatic version bump
+        if: needs.check-release-needed.outputs.auto_bump == 'true'
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ needs.check-release-needed.outputs.version }}
+        run: |
+          node scripts/bump-version.mjs "$TARGET_VERSION"
       - name: Install dependencies
         shell: bash
         run: |
@@ -103,16 +170,35 @@ jobs:
             npm install --no-audit --no-fund
           fi
       - run: npm run lint
+      - name: Run frontend unit tests
+        shell: bash
+        run: npx tsx --test src/store/*.test.ts
       - run: npm run build
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
       - name: Build Tauri Windows Installer
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TOM_LICENSE_PUBLIC_KEY_B64: ${{ secrets.TOM_LICENSE_PUBLIC_KEY_B64 }}
         with:
           tagName: v__VERSION__
           releaseName: "TOM Pharmacy ERP v__VERSION__"
-          releaseBody: "Windows 10/11 (64-bit) desktop installers (.exe / .msi) for TOM Pharmacy ERP."
+          releaseBody: "Automated Windows 10/11 (64-bit) release (.exe / .msi) for TOM Pharmacy ERP."
           releaseDraft: false
           prerelease: false
+      - name: Commit bumped version back to main
+        if: needs.check-release-needed.outputs.auto_bump == 'true' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ needs.check-release-needed.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src/store/updaterStore.ts src/store/brandingStore.ts services/cloud-api/package.json services/cloud-api/src/modules/health/health.controller.ts index.html docs/HARDWARE_SETUP_GUIDE.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): bump version to v${TARGET_VERSION} [auto-release]"
+            git push origin HEAD:main || echo "::warning::Could not push version bump commit back to main (check branch protection rules)."
+          fi

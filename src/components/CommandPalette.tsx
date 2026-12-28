@@ -166,7 +166,7 @@ export function CommandPalette({
           ) {
             list.push({
               id: `prd-${p.id}`,
-              group: isAr ? 'الأدوية والمنتجات' : 'Medicines',
+              group: isAr ? 'الأدوية والمستحضرات' : 'Medicines & Products',
               title: isAr ? p.tradeNameAr : p.tradeNameEn,
               subtitle: `${p.barcode} · ${formatMoneyMinor(p.salePriceMinor)}`,
               icon: 'product',

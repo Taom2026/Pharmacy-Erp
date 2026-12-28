@@ -1,10 +1,12 @@
 import { useState } from 'react';
-import { Download, FileText, Printer, RotateCcw, X } from 'lucide-react';
+import { Archive, Download, FileText, Pencil, Plus, Printer, RotateCcw, Trash2, X } from 'lucide-react';
 import { formatMoneyMinor, generateCsvDownload } from '../../bridge/desktopBridge';
 import { ROLES } from '../../data/architectureData';
+import { PharmacyBranding } from '../../store/brandingStore';
 import {
   addBankAccount,
   addBranchLicensed,
+  addCashVault,
   addCustomer,
   addEmployeeLicensed,
   addGlAccount,
@@ -14,21 +16,31 @@ import {
   closeAndReconcileShift,
   collectCustomerPayment,
   computeAccountBalanceMinor,
+  deleteOrDeactivateCashVault,
+  deleteOrDeactivateSupplier,
   findAccountByCode,
+  hasCashVaultTransactions,
+  hasSupplierTransactions,
+  isPrimaryCashVault,
   paySupplierBalance,
   postBalancedJournal,
   postCashBankTransfer,
   postExpenseVoucher,
   postPurchaseReturn,
-  postPurchaseTransaction,
   postSaleTransaction,
+  resolveCashVaultDisplayName,
   reverseJournalEntry,
   toggleBankAccountStatus,
   toggleCashboxShift,
+  updateCashVault,
   updateEmployeeSecurity,
   updateExchangeRate,
+  updateSupplierDetails,
 } from '../../store/erpStore';
-import { ErpModuleId, ErpState, Language, RoleId } from '../../types/erp';
+import { getPaymentMethodLabel } from '../../store/paymentsHelper';
+import { Cashbox, ErpModuleId, ErpState, Language, PermissionId, RoleId, Supplier } from '../../types/erp';
+import { NewStockEntryView } from './NewStockEntryView';
+import { PrintDocumentFooter, PrintDocumentHeader } from './PrintDocumentFrame';
 
 interface SharedProps {
   state: ErpState;
@@ -36,82 +48,49 @@ interface SharedProps {
   orgId: string;
   branchId: string;
   actor: string;
+  branding?: PharmacyBranding;
+  permissions?: Set<PermissionId>;
+  isSystemAdmin?: boolean;
   onUpdateState: (next: ErpState) => void;
   onNavigate?: (mod: ErpModuleId) => void;
 }
 
-export function PurchasingView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+export function PurchasingView({
+  state,
+  language,
+  orgId,
+  branchId,
+  actor,
+  branding,
+  permissions,
+  isSystemAdmin,
+  onUpdateState,
+}: SharedProps) {
   const isAr = language === 'ar';
+  const org = state.organizations.find((o) => o.id === orgId);
   const suppliers = state.suppliers.filter((s) => s.orgId === orgId);
   const products = state.products.filter((p) => p.orgId === orgId);
   const purchases = state.purchases.filter((p) => p.orgId === orgId);
 
-  const [supplierId, setSupplierId] = useState(suppliers[0]?.id ?? '');
-  const [productId, setProductId] = useState(products[0]?.id ?? '');
-  const [lotNumber, setLotNumber] = useState('LOT-2027-A1');
-  const [expiryDate, setExpiryDate] = useState('2028-06-30');
-  const [qty, setQty] = useState('10');
-  const [unitCost, setUnitCost] = useState('5000');
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'credit'>('credit');
   const [purQuery, setPurQuery] = useState('');
   const [printPurId, setPrintPurId] = useState<string | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const res = await postPurchaseTransaction(state, {
-      orgId,
-      branchId,
-      actor,
-      supplierId: supplierId || suppliers[0]?.id || '',
-      productId: productId || products[0]?.id || '',
-      lotNumber,
-      expiryDate,
-      qty: Math.round(Number(qty)),
-      unitCostMinor: Math.round(Number(unitCost) * 100),
-      paymentMethod,
-    });
-    if (!res.ok) {
-      setMsg(res.error);
-      return;
-    }
-    onUpdateState(res.state);
-    setMsg(isAr ? 'تم استلام الفاتورة، إضافة التشغيلة، وترحيل القيد المزدوج.' : 'Purchase received, batch created, and GL journal posted.');
-  };
-
   return (
     <div className="space-y-5">
-      <form onSubmit={handleSubmit} className="surface-panel rounded-lg p-5 space-y-4">
-        <h2 className="text-sm font-semibold">{isAr ? 'استلام فاتورة مشتريات جديدة' : 'Receive Purchase Invoice'}</h2>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-          <select value={supplierId} onChange={(e) => setSupplierId(e.target.value)} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
-            {suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-          </select>
-          <select value={productId} onChange={(e) => setProductId(e.target.value)} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
-            {products.map((p) => <option key={p.id} value={p.id}>{isAr ? p.tradeNameAr : p.tradeNameEn}</option>)}
-          </select>
-          <input value={lotNumber} onChange={(e) => setLotNumber(e.target.value)} placeholder="Lot Number" className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-          <input type="date" value={expiryDate} onChange={(e) => setExpiryDate(e.target.value)} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-          <input type="number" min="1" value={qty} onChange={(e) => setQty(e.target.value)} placeholder="Qty" className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-          <input type="number" min="1" step="0.01" value={unitCost} onChange={(e) => setUnitCost(e.target.value)} placeholder="Unit Cost SDG" className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 text-xs">
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input type="radio" checked={paymentMethod === 'credit'} onChange={() => setPaymentMethod('credit')} />
-              {isAr ? 'آجل (حساب المورد)' : 'Credit (AP)'}
-            </label>
-            <label className="flex items-center gap-1.5 cursor-pointer">
-              <input type="radio" checked={paymentMethod === 'cash'} onChange={() => setPaymentMethod('cash')} />
-              {isAr ? 'نقدي (من الصندوق)' : 'Cash (Drawer)'}
-            </label>
-          </div>
-          <button type="submit" className="h-9 px-5 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer">
-            {isAr ? 'ترحيل المشتريات' : 'Post Purchase'}
-          </button>
-        </div>
-        {msg && <div className="text-xs font-medium text-[var(--accent)]">{msg}</div>}
-      </form>
+      <NewStockEntryView
+        state={state}
+        language={language}
+        orgId={orgId}
+        branchId={branchId}
+        actor={actor}
+        org={org}
+        branding={branding}
+        permissions={permissions}
+        isSystemAdmin={isSystemAdmin}
+        onUpdateState={onUpdateState}
+      />
+      {msg && <div className="text-xs font-medium text-[var(--accent)] px-1">{msg}</div>}
 
       {(() => {
         const pq = purQuery.trim().toLowerCase();
@@ -232,23 +211,35 @@ export function PurchasingView({ state, language, orgId, branchId, actor, onUpda
 
             {printed && (
               <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setPrintPurId(null)}>
-                <div className="surface-panel rounded-lg max-w-md w-full p-6 space-y-4 text-xs" onClick={(e) => e.stopPropagation()}>
-                  <div className="flex items-start justify-between border-b border-[var(--border-hairline)] pb-3">
-                    <div>
-                      <div className="text-base font-bold">{isAr ? 'سند استلام فاتورة مشتريات' : 'Purchase Receiving Voucher'}</div>
-                      <div className="font-mono text-[var(--text-muted)]" dir="ltr">{printed.invoiceNo} · {printed.createdAt.slice(0, 19).replace('T', ' ')}</div>
-                    </div>
-                    <button type="button" onClick={() => setPrintPurId(null)} className="h-7 w-7 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+                <div className="surface-panel rounded-lg max-w-lg w-full p-6 space-y-4 text-xs" onClick={(e) => e.stopPropagation()}>
+                  <PrintDocumentHeader
+                    branding={branding}
+                    org={org}
+                    language={language}
+                    documentTitle={isAr ? 'سند استلام فاتورة مشتريات' : 'Purchase Receiving Voucher'}
+                    referenceNo={printed.invoiceNo}
+                    printDate={printed.createdAt.slice(0, 10)}
+                    subtitle={printed.supplierInvoiceNo ? (isAr ? `فاتورة المورد: ${printed.supplierInvoiceNo}` : `Supplier Ref: ${printed.supplierInvoiceNo}`) : undefined}
+                  />
+                  <div className="flex items-center justify-end no-print">
+                    <button type="button" onClick={() => setPrintPurId(null)} className="h-7 w-7 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer" aria-label={isAr ? 'إغلاق' : 'Close'}><X className="w-3.5 h-3.5" /></button>
                   </div>
                   <div className="space-y-2">
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'المورد:' : 'Supplier:'}</span><span className="font-semibold">{suppliers.find((s) => s.id === printed.supplierId)?.name}</span></div>
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'الصنف:' : 'Medicine:'}</span><span className="font-semibold">{(() => { const p = products.find((x) => x.id === printed.productId); return p ? (isAr ? p.tradeNameAr : p.tradeNameEn) : printed.productId; })()}</span></div>
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'التشغيلة / الصلاحية:' : 'Lot / Expiry:'}</span><span className="font-mono" dir="ltr">{printed.lotNumber} · {printed.expiryDate}</span></div>
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'الكمية × التكلفة:' : 'Qty × Unit Cost:'}</span><span className="font-mono" dir="ltr">{printed.qty} × {formatMoneyMinor(printed.unitCostMinor)}</span></div>
-                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'طريقة الدفع:' : 'Payment:'}</span><span className="font-mono">{printed.paymentMethod}</span></div>
+                    {(printed.discountMinor ?? 0) > 0 && (
+                      <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'الخصم:' : 'Discount:'}</span><span className="font-mono" dir="ltr">{formatMoneyMinor(printed.discountMinor ?? 0)}</span></div>
+                    )}
+                    {(printed.additionalCostsMinor ?? 0) > 0 && (
+                      <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'مصاريف إضافية:' : 'Additional Costs:'}</span><span className="font-mono" dir="ltr">{formatMoneyMinor(printed.additionalCostsMinor ?? 0)}</span></div>
+                    )}
+                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'طريقة الدفع:' : 'Payment:'}</span><span>{getPaymentMethodLabel(printed.paymentMethod, language)}</span></div>
                     <div className="flex justify-between border-t border-[var(--border-hairline)] pt-2 text-sm font-bold"><span>{isAr ? 'الإجمالي' : 'Total'}</span><span className="font-mono" dir="ltr">{formatMoneyMinor(printed.totalMinor)}</span></div>
                   </div>
-                  <div className="flex justify-end gap-2">
+                  <PrintDocumentFooter branding={branding} language={language} />
+                  <div className="flex justify-end gap-2 no-print">
                     <button type="button" onClick={() => window.print()} className="h-8 px-3 rounded border border-[var(--border-hairline)] flex items-center gap-1.5 cursor-pointer"><Printer className="w-3.5 h-3.5" />{isAr ? 'طباعة' : 'Print'}</button>
                     <button type="button" onClick={() => setPrintPurId(null)} className="h-8 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إغلاق' : 'Close'}</button>
                   </div>
@@ -381,8 +372,8 @@ export function AccountingView({ state, language, orgId, branchId, actor, onUpda
           <input required type="number" step="0.01" min="0.01" value={expAmount} onChange={(e) => setExpAmount(e.target.value)} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
         </div>
         <select value={expMethod} onChange={(e) => setExpMethod(e.target.value as 'cash' | 'bank')} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
-          <option value="cash">{isAr ? 'من الصندوق (1010)' : 'Cash (1010)'}</option>
-          <option value="bank">{isAr ? 'من البنك (1020)' : 'Bank (1020)'}</option>
+          <option value="cash">{isAr ? 'كاش (1010)' : 'Cash (1010)'}</option>
+          <option value="bank">{isAr ? 'بنكي (1020)' : 'Bank (1020)'}</option>
         </select>
         <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
           {isAr ? 'صرف المصروف' : 'Post Expense'}
@@ -544,94 +535,244 @@ export function AccountingView({ state, language, orgId, branchId, actor, onUpda
   );
 }
 
-export function CashboxesView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+export function CashboxesView({
+  state,
+  language,
+  orgId,
+  branchId,
+  actor,
+  permissions,
+  isSystemAdmin,
+  onUpdateState,
+}: SharedProps) {
   const isAr = language === 'ar';
-  const boxes = state.cashboxes.filter((c) => c.orgId === orgId);
+  const canManage = isSystemAdmin || !permissions || permissions.has('cashboxes.manage');
+  const allBoxes = state.cashboxes.filter((c) => c.orgId === orgId);
+  const [showArchived, setShowArchived] = useState(false);
+  const boxes = showArchived ? allBoxes : allBoxes.filter((c) => c.isActive !== false);
+  const orgAccounts = state.accounts.filter((a) => a.orgId === orgId && a.type === 'asset');
+
   const [countedMap, setCountedMap] = useState<Record<string, string>>({});
-  const [msg, setMsg] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [newNameAr, setNewNameAr] = useState('');
+  const [newNameEn, setNewNameEn] = useState('');
+  const [newDesc, setNewDesc] = useState('');
+  const [newGlId, setNewGlId] = useState('');
+  const [newOpening, setNewOpening] = useState('');
+
+  const [editingVault, setEditingVault] = useState<Cashbox | null>(null);
+  const [editNameAr, setEditNameAr] = useState('');
+  const [editNameEn, setEditNameEn] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+
+  const [confirmVault, setConfirmVault] = useState<Cashbox | null>(null);
   const history = (state.shiftHistory ?? []).filter((h) => h.orgId === orgId);
+  const archivedCount = allBoxes.filter((c) => c.isActive === false).length;
+
+  const openEdit = (cb: Cashbox) => {
+    setEditingVault(cb);
+    setEditNameAr(resolveCashVaultDisplayName(state, cb, 'ar'));
+    setEditNameEn(resolveCashVaultDisplayName(state, cb, 'en'));
+    setEditDesc(cb.description ?? '');
+  };
 
   return (
     <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold">{isAr ? 'الخزن النقدية' : 'Cash Vaults'}</h2>
+          <p className="text-xs text-[var(--text-muted)]">
+            {isAr
+              ? 'إدارة الخزنة الرئيسية والخزن الفرعية مع تتبع الأرصدة المستقلة وحسابات الأستاذ العام.'
+              : 'Manage the Main Cash Vault and secondary vaults with independent GL balances.'}
+          </p>
+        </div>
+        <div className="flex items-center gap-2 text-xs">
+          {archivedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium cursor-pointer"
+            >
+              {showArchived
+                ? isAr ? 'إخفاء المؤرشفة' : 'Hide Archived'
+                : isAr ? `إظهار المؤرشفة (${archivedCount})` : `Show Archived (${archivedCount})`}
+            </button>
+          )}
+          {canManage && (
+            <button
+              type="button"
+              onClick={() => setShowAddModal(true)}
+              className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              {isAr ? 'إضافة خزنة جديدة' : 'Add New Cash Vault'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {msg && (
+        <div className={`text-xs font-medium px-3 py-2 rounded border ${msg.ok ? 'border-[#16A34A]/40 bg-[#16A34A]/5 text-[#16A34A]' : 'border-[#DC2626]/40 bg-[#DC2626]/5 text-[#DC2626]'}`}>
+          {msg.text}
+        </div>
+      )}
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {boxes.map((cb) => {
           const bal = computeAccountBalanceMinor(state, cb.glAccountId);
+          const isPrimary = isPrimaryCashVault(state, cb);
+          const isInactive = cb.isActive === false;
+          const glAcc = state.accounts.find((a) => a.id === cb.glAccountId);
+          const displayName = resolveCashVaultDisplayName(state, cb, language);
           return (
-            <div key={cb.id} className="surface-panel rounded-lg p-5 space-y-3">
-              <div className="flex justify-between text-xs text-[var(--text-muted)]">
-                <span>{isAr ? 'صندوق فرع' : 'Branch Cashbox'}</span>
+            <div key={cb.id} className={`surface-panel rounded-lg p-5 space-y-3 ${isInactive ? 'opacity-70' : ''}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+                <div className="flex items-center gap-2">
+                  <span className={`font-semibold ${isPrimary ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'}`}>
+                    {isPrimary
+                      ? isAr ? 'الخزنة الرئيسية' : 'Main Cash Vault'
+                      : isAr ? 'خزنة نقدية' : 'Cash Vault'}
+                  </span>
+                  {glAcc && (
+                    <span className="font-mono text-[11px]" dir="ltr">GL {glAcc.code}</span>
+                  )}
+                  {isInactive && (
+                    <span className="text-[11px] font-semibold text-[#D97706]">
+                      {isAr ? 'مؤرشفة' : 'Archived'}
+                    </span>
+                  )}
+                </div>
                 <span className={`font-mono ${cb.isShiftOpen ? 'text-[#16A34A]' : 'text-[#D97706]'}`}>
                   {cb.isShiftOpen ? (isAr ? 'وردية مفتوحة' : 'Shift Open') : (isAr ? 'وردية مغلقة' : 'Shift Closed')}
                 </span>
               </div>
-              <h3 className="text-base font-semibold">{isAr ? cb.nameAr : cb.nameEn}</h3>
+
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="text-base font-semibold truncate">{displayName}</h3>
+                  {cb.description && (
+                    <p className="text-[11px] text-[var(--text-muted)] mt-0.5">{cb.description}</p>
+                  )}
+                </div>
+                {canManage && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => openEdit(cb)}
+                      className="h-7 px-2 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] inline-flex items-center gap-1 text-[11px] cursor-pointer"
+                      title={isAr ? 'تعديل الخزنة' : 'Edit Vault'}
+                    >
+                      <Pencil className="w-3 h-3" />
+                      {isAr ? 'تعديل' : 'Edit'}
+                    </button>
+                    {isInactive ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await deleteOrDeactivateCashVault(state, {
+                            orgId,
+                            branchId,
+                            actor,
+                            vaultId: cb.id,
+                            mode: 'reactivate',
+                          });
+                          if (!res.ok) {
+                            setMsg({ ok: false, text: res.error });
+                            return;
+                          }
+                          onUpdateState(res.state);
+                          setMsg({ ok: true, text: isAr ? 'تمت إعادة تفعيل الخزنة.' : 'Cash vault reactivated.' });
+                        }}
+                        className="h-7 px-2 rounded border border-[#16A34A]/40 text-[#16A34A] inline-flex items-center gap-1 text-[11px] cursor-pointer"
+                      >
+                        {isAr ? 'تفعيل' : 'Restore'}
+                      </button>
+                    ) : !isPrimary ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmVault(cb)}
+                        className="h-7 px-2 rounded border border-[var(--border-hairline)] text-[#DC2626] hover:bg-[#DC2626]/5 inline-flex items-center gap-1 text-[11px] cursor-pointer"
+                        title={isAr ? 'حذف أو أرشفة' : 'Delete / Archive'}
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+
               <div className="text-2xl font-bold font-mono tabular-nums text-[var(--accent)]" dir="ltr">
                 {formatMoneyMinor(bal.netMinor)}
               </div>
-              {cb.isShiftOpen ? (
-                <div className="flex items-center gap-2 pt-2 border-t border-[var(--border-hairline)] text-xs">
-                  <input
-                    type="number"
-                    step="0.01"
-                    placeholder={isAr ? 'الرصيد الفعلي المعدود (SDG)' : 'Counted Cash (SDG)'}
-                    value={countedMap[cb.id] ?? ''}
-                    onChange={(e) => setCountedMap({ ...countedMap, [cb.id]: e.target.value })}
-                    className="h-9 px-2.5 flex-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
-                    dir="ltr"
-                  />
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const raw = (countedMap[cb.id] ?? '').trim();
-                      const val = raw !== '' ? Number(raw) : bal.netMinor / 100;
-                      if (!Number.isFinite(val) || val < 0) {
-                        setMsg(isAr ? 'يرجى إدخال مبلغ فعلي صالح (صفر أو أكبر).' : 'Enter a valid non-negative counted cash amount.');
-                        return;
-                      }
-                      const res = await closeAndReconcileShift(state, {
-                        orgId,
-                        branchId,
-                        cashboxId: cb.id,
-                        countedMinor: Math.round(val * 100),
-                        actor,
-                      });
-                      if (res.ok) {
-                        onUpdateState(res.state);
-                        setMsg(isAr ? 'تمت مطابقة الوردية وإغلاقها وترحيل أي فرق تلقائياً.' : 'Shift reconciled & closed; variance journal posted if non-zero.');
-                        setCountedMap({ ...countedMap, [cb.id]: '' });
-                      } else {
-                        setMsg(res.error);
-                      }
-                    }}
-                    className="h-9 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer whitespace-nowrap"
-                  >
-                    {isAr ? 'مطابقة وإغلاق' : 'Reconcile & Close'}
-                  </button>
-                </div>
-              ) : (
-                <div className="pt-2 border-t border-[var(--border-hairline)]">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const res = await toggleCashboxShift(state, { orgId, branchId, actor, cashboxId: cb.id, open: true });
-                      if (res.ok) {
-                        onUpdateState(res.state);
-                        setMsg(isAr ? 'تم فتح وردية جديدة للصندوق.' : 'New cashbox shift opened.');
-                      } else {
-                        setMsg(res.error);
-                      }
-                    }}
-                    className="w-full h-9 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer"
-                  >
-                    {isAr ? 'فتح وردية جديدة' : 'Open New Shift'}
-                  </button>
-                </div>
+
+              {!isInactive && (
+                cb.isShiftOpen ? (
+                  <div className="flex items-center gap-2 pt-2 border-t border-[var(--border-hairline)] text-xs">
+                    <input
+                      type="number"
+                      step="0.01"
+                      placeholder={isAr ? 'الرصيد الفعلي المعدود (SDG)' : 'Counted Cash (SDG)'}
+                      value={countedMap[cb.id] ?? ''}
+                      onChange={(e) => setCountedMap({ ...countedMap, [cb.id]: e.target.value })}
+                      className="h-9 px-2.5 flex-1 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+                      dir="ltr"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const raw = (countedMap[cb.id] ?? '').trim();
+                        const val = raw !== '' ? Number(raw) : bal.netMinor / 100;
+                        if (!Number.isFinite(val) || val < 0) {
+                          setMsg({ ok: false, text: isAr ? 'يرجى إدخال مبلغ فعلي صالح (صفر أو أكبر).' : 'Enter a valid non-negative counted cash amount.' });
+                          return;
+                        }
+                        const res = await closeAndReconcileShift(state, {
+                          orgId,
+                          branchId,
+                          cashboxId: cb.id,
+                          countedMinor: Math.round(val * 100),
+                          actor,
+                        });
+                        if (res.ok) {
+                          onUpdateState(res.state);
+                          setMsg({ ok: true, text: isAr ? 'تمت مطابقة الوردية وإغلاقها وترحيل أي فرق تلقائياً.' : 'Shift reconciled & closed; variance journal posted if non-zero.' });
+                          setCountedMap({ ...countedMap, [cb.id]: '' });
+                        } else {
+                          setMsg({ ok: false, text: res.error });
+                        }
+                      }}
+                      className="h-9 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      {isAr ? 'مطابقة وإغلاق' : 'Reconcile & Close'}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="pt-2 border-t border-[var(--border-hairline)]">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await toggleCashboxShift(state, { orgId, branchId, actor, cashboxId: cb.id, open: true });
+                        if (res.ok) {
+                          onUpdateState(res.state);
+                          setMsg({ ok: true, text: isAr ? 'تم فتح وردية جديدة للخزنة.' : 'New vault shift opened.' });
+                        } else {
+                          setMsg({ ok: false, text: res.error });
+                        }
+                      }}
+                      className="w-full h-9 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer"
+                    >
+                      {isAr ? 'فتح وردية جديدة' : 'Open New Shift'}
+                    </button>
+                  </div>
+                )
               )}
             </div>
           );
         })}
       </div>
-      {msg && <div className="text-xs font-medium text-[var(--accent)]">{msg}</div>}
+
       {history.length > 0 && (
         <section className="surface-panel rounded-lg overflow-hidden">
           <div className="px-4 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-semibold">
@@ -653,6 +794,183 @@ export function CashboxesView({ state, language, orgId, branchId, actor, onUpdat
           </table>
         </section>
       )}
+
+      {showAddModal && (
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setShowAddModal(false)}>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const openingMinor = newOpening.trim() ? Math.round(Number(newOpening) * 100) : 0;
+              const res = await addCashVault(state, {
+                orgId,
+                branchId,
+                actor,
+                nameAr: newNameAr,
+                nameEn: newNameEn || newNameAr,
+                description: newDesc,
+                glAccountId: newGlId || undefined,
+                openingBalanceMinor: openingMinor,
+              });
+              if (!res.ok) {
+                setMsg({ ok: false, text: res.error });
+                return;
+              }
+              onUpdateState(res.state);
+              setShowAddModal(false);
+              setNewNameAr('');
+              setNewNameEn('');
+              setNewDesc('');
+              setNewGlId('');
+              setNewOpening('');
+              setMsg({ ok: true, text: isAr ? 'تمت إضافة الخزنة الجديدة بنجاح.' : 'New cash vault created.' });
+            }}
+            className="surface-panel rounded-lg max-w-md w-full p-5 space-y-3 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-2.5">
+              <h3 className="text-sm font-bold">{isAr ? 'إضافة خزنة جديدة' : 'Add New Cash Vault'}</h3>
+              <button type="button" onClick={() => setShowAddModal(false)} className="h-7 w-7 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[var(--text-muted)]">{isAr ? 'اسم الخزنة (عربي) *' : 'Vault Name (Arabic) *'}</label>
+              <input required value={newNameAr} onChange={(e) => setNewNameAr(e.target.value)} placeholder={isAr ? 'مثال: خزنة الاحتياط / خزنة المساء' : 'e.g. Reserve Cash Vault'} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[var(--text-muted)]">{isAr ? 'الاسم بالإنجليزية' : 'Vault Name (English)'}</label>
+              <input value={newNameEn} onChange={(e) => setNewNameEn(e.target.value)} placeholder="Reserve Vault" className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" dir="ltr" />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[var(--text-muted)]">{isAr ? 'وصف اختياري' : 'Description (optional)'}</label>
+              <input value={newDesc} onChange={(e) => setNewDesc(e.target.value)} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'حساب الأستاذ العام (اختياري)' : 'GL Account (optional)'}</label>
+                <select value={newGlId} onChange={(e) => setNewGlId(e.target.value)} className="w-full h-9 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+                  <option value="">{isAr ? 'إنشاء حساب مستقل تلقائياً' : 'Auto-create independent GL'}</option>
+                  {orgAccounts.map((a) => (
+                    <option key={a.id} value={a.id}>{a.code} — {isAr ? a.nameAr : a.nameEn}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'الرصيد الافتتاحي (SDG)' : 'Opening Balance (SDG)'}</label>
+                <input type="number" min="0" step="0.01" value={newOpening} onChange={(e) => setNewOpening(e.target.value)} placeholder="0.00" className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowAddModal(false)} className="h-8 px-3 rounded border border-[var(--border-hairline)] cursor-pointer">{isAr ? 'إلغاء' : 'Cancel'}</button>
+              <button type="submit" className="h-8 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'حفظ الخزنة' : 'Create Vault'}</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {editingVault && (
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setEditingVault(null)}>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const res = await updateCashVault(state, {
+                orgId,
+                branchId,
+                actor,
+                vaultId: editingVault.id,
+                nameAr: editNameAr,
+                nameEn: editNameEn,
+                description: editDesc,
+              });
+              if (!res.ok) {
+                setMsg({ ok: false, text: res.error });
+                return;
+              }
+              onUpdateState(res.state);
+              setEditingVault(null);
+              setMsg({ ok: true, text: isAr ? 'تم تحديث بيانات الخزنة.' : 'Cash vault updated.' });
+            }}
+            className="surface-panel rounded-lg max-w-md w-full p-5 space-y-3 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-2.5">
+              <h3 className="text-sm font-bold">{isAr ? 'تعديل بيانات الخزنة' : 'Edit Cash Vault'}</h3>
+              <button type="button" onClick={() => setEditingVault(null)} className="h-7 w-7 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[var(--text-muted)]">{isAr ? 'اسم الخزنة (عربي) *' : 'Vault Name (Arabic) *'}</label>
+              <input required value={editNameAr} onChange={(e) => setEditNameAr(e.target.value)} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[var(--text-muted)]">{isAr ? 'الاسم بالإنجليزية' : 'Vault Name (English)'}</label>
+              <input value={editNameEn} onChange={(e) => setEditNameEn(e.target.value)} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" dir="ltr" />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-[var(--text-muted)]">{isAr ? 'الوصف' : 'Description'}</label>
+              <input value={editDesc} onChange={(e) => setEditDesc(e.target.value)} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditingVault(null)} className="h-8 px-3 rounded border border-[var(--border-hairline)] cursor-pointer">{isAr ? 'إلغاء' : 'Cancel'}</button>
+              <button type="submit" className="h-8 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'حفظ التعديلات' : 'Save Changes'}</button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {confirmVault && (() => {
+        const linked = hasCashVaultTransactions(state, confirmVault.id);
+        return (
+          <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setConfirmVault(null)}>
+            <div className="surface-panel rounded-lg max-w-md w-full p-5 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
+              <h3 className="text-sm font-bold text-[#DC2626]">
+                {linked
+                  ? isAr ? 'تعذر الحذف النهائي — أرشفة الخزنة' : 'Cannot Delete — Archive Vault'
+                  : isAr ? 'تأكيد حذف الخزنة' : 'Confirm Delete Vault'}
+              </h3>
+              <p className="text-[var(--text-secondary)]">
+                {linked
+                  ? isAr
+                    ? `الخزنة "${resolveCashVaultDisplayName(state, confirmVault, language)}" مرتبطة بحركات مالية أو ورديات سابقة. حفاظاً على السجلات المحاسبية لا يمكن حذفها نهائياً، ولكن يمكنك إيقافها وأرشفتها بأمان.`
+                    : `Vault "${resolveCashVaultDisplayName(state, confirmVault, language)}" has recorded transactions or shift history. To preserve accounting integrity it cannot be permanently deleted, only archived.`
+                  : isAr
+                    ? `هل أنت متأكد من حذف الخزنة "${resolveCashVaultDisplayName(state, confirmVault, language)}"؟ لا توجد حركات مالية مرتبطة بها.`
+                    : `Permanently delete unlinked vault "${resolveCashVaultDisplayName(state, confirmVault, language)}"?`}
+              </p>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setConfirmVault(null)} className="h-8 px-3 rounded border border-[var(--border-hairline)] cursor-pointer">{isAr ? 'إلغاء' : 'Cancel'}</button>
+                {linked ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await deleteOrDeactivateCashVault(state, { orgId, branchId, actor, vaultId: confirmVault.id, mode: 'deactivate' });
+                      if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
+                      onUpdateState(res.state);
+                      setConfirmVault(null);
+                      setMsg({ ok: true, text: isAr ? 'تمت أرشفة الخزنة مع حفظ كامل سجلاتها.' : 'Cash vault archived with full history preserved.' });
+                    }}
+                    className="h-8 px-4 rounded bg-[#D97706] text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    {isAr ? 'إيقاف / أرشفة' : 'Archive Vault'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await deleteOrDeactivateCashVault(state, { orgId, branchId, actor, vaultId: confirmVault.id, mode: 'delete' });
+                      if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
+                      onUpdateState(res.state);
+                      setConfirmVault(null);
+                      setMsg({ ok: true, text: isAr ? 'تم حذف الخزنة بنجاح.' : 'Cash vault deleted.' });
+                    }}
+                    className="h-8 px-4 rounded bg-[#DC2626] text-white font-semibold cursor-pointer"
+                  >
+                    {isAr ? 'حذف نهائي' : 'Delete'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
@@ -768,15 +1086,15 @@ export function BanksView({ state, language, orgId, branchId, actor, onUpdateSta
           if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
           onUpdateState(res.state);
           setTrfAmount(''); setTrfNote('');
-          setMsg({ ok: true, text: isAr ? 'تم ترحيل التحويل بين الصندوق والبنك.' : 'Cash/Bank transfer journal posted.' });
+          setMsg({ ok: true, text: isAr ? 'تم ترحيل التحويل بين كاش وبنك.' : 'Cash & Bank transfer journal posted.' });
         }}
         className="surface-panel rounded-lg p-5 space-y-3 text-xs"
       >
-        <h3 className="text-sm font-semibold">{isAr ? 'تحويل نقدي بين الصندوق والبنك (إيداع / سحب)' : 'Cashbox ↔ Bank Transfer'}</h3>
+        <h3 className="text-sm font-semibold">{isAr ? 'تحويل مالي: كاش وبنك (إيداع / سحب)' : 'Cash & Bank Transfer'}</h3>
         <div className="flex flex-wrap gap-3">
           <select value={trfDir} onChange={(e) => setTrfDir(e.target.value as 'cash_to_bank' | 'bank_to_cash')} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
-            <option value="cash_to_bank">{isAr ? 'إيداع: صندوق → بنك (1010 → 1020)' : 'Deposit: Cash → Bank'}</option>
-            <option value="bank_to_cash">{isAr ? 'سحب: بنك → صندوق (1020 → 1010)' : 'Withdraw: Bank → Cash'}</option>
+            <option value="cash_to_bank">{isAr ? 'إيداع: كاش → بنك (1010 → 1020)' : 'Deposit: Cash → Bank'}</option>
+            <option value="bank_to_cash">{isAr ? 'سحب: بنك → كاش (1020 → 1010)' : 'Withdraw: Bank → Cash'}</option>
           </select>
           <input required type="number" step="0.01" min="0.01" value={trfAmount} onChange={(e) => setTrfAmount(e.target.value)} placeholder={isAr ? 'المبلغ (SDG)' : 'Amount (SDG)'} className="h-9 w-36 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
           <input value={trfNote} onChange={(e) => setTrfNote(e.target.value)} placeholder={isAr ? 'رقم الإيصال البنكي / ملاحظة' : 'Bank slip / note'} className="h-9 flex-1 min-w-[180px] px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
@@ -834,8 +1152,9 @@ export function BanksView({ state, language, orgId, branchId, actor, onUpdateSta
   );
 }
 
-export function CustomersView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+export function CustomersView({ state, language, orgId, branchId, actor, branding, onUpdateState }: SharedProps) {
   const isAr = language === 'ar';
+  const org = state.organizations.find((o) => o.id === orgId);
   const customers = state.customers.filter((c) => c.orgId === orgId);
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
@@ -865,8 +1184,8 @@ export function CustomersView({ state, language, orgId, branchId, actor, onUpdat
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2">
           <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as 'cash' | 'bank')} className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)]">
-            <option value="cash">{isAr ? 'التحصيل عبر: الصندوق النقدي (1010)' : 'Collect via: Cashbox (1010)'}</option>
-            <option value="bank">{isAr ? 'التحصيل عبر: البنك (1020)' : 'Collect via: Bank (1020)'}</option>
+            <option value="cash">{isAr ? 'التحصيل عبر: كاش (1010)' : 'Collect via: Cash (1010)'}</option>
+            <option value="bank">{isAr ? 'التحصيل عبر: بنكي (1020)' : 'Collect via: Bank (1020)'}</option>
           </select>
           <button
             type="button"
@@ -986,12 +1305,9 @@ export function CustomersView({ state, language, orgId, branchId, actor, onUpdat
         ].sort((a, b) => a.date.localeCompare(b.date));
         return (
           <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setStmtCustomerId(null)}>
-            <div className="surface-panel rounded-lg max-w-2xl w-full max-h-[82vh] flex flex-col overflow-hidden text-xs" onClick={(e) => e.stopPropagation()}>
-              <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-sm font-bold">{isAr ? `كشف حساب عميل: ${cust.fullName}` : `Customer Statement: ${cust.fullName}`}</div>
-                  <div className="font-mono text-[var(--text-muted)]" dir="ltr">{isAr ? 'الرصيد الحالي:' : 'Current Balance:'} {formatMoneyMinor(cust.balanceMinor)}</div>
-                </div>
+            <div className="surface-panel rounded-lg max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden text-xs" onClick={(e) => e.stopPropagation()}>
+              <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2 no-print">
+                <div className="font-mono text-[var(--text-muted)]" dir="ltr">{isAr ? 'الرصيد الحالي:' : 'Current Balance:'} {formatMoneyMinor(cust.balanceMinor)}</div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -1004,7 +1320,14 @@ export function CustomersView({ state, language, orgId, branchId, actor, onUpdat
                   <button type="button" onClick={() => setStmtCustomerId(null)} className="h-8 w-8 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
                 </div>
               </div>
-              <div className="overflow-y-auto p-4">
+              <div className="overflow-y-auto p-5 space-y-3">
+                <PrintDocumentHeader
+                  branding={branding}
+                  org={org}
+                  language={language}
+                  documentTitle={isAr ? 'كشف حساب شهري — عميل' : 'Monthly Customer Statement'}
+                  subtitle={`${cust.fullName} · ${isAr ? 'الرصيد الحالي:' : 'Balance:'} ${formatMoneyMinor(cust.balanceMinor)}`}
+                />
                 {rows.length === 0 ? (
                   <div className="py-8 text-center text-[var(--text-muted)]">{isAr ? 'لا توجد حركات مسجلة لهذا العميل بعد.' : 'No transactions recorded for this customer yet.'}</div>
                 ) : (
@@ -1031,6 +1354,7 @@ export function CustomersView({ state, language, orgId, branchId, actor, onUpdat
                     </tbody>
                   </table>
                 )}
+                <PrintDocumentFooter branding={branding} language={language} />
               </div>
             </div>
           </div>
@@ -1040,14 +1364,43 @@ export function CustomersView({ state, language, orgId, branchId, actor, onUpdat
   );
 }
 
-export function SuppliersView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+export function SuppliersView({
+  state,
+  language,
+  orgId,
+  branchId,
+  actor,
+  branding,
+  permissions,
+  isSystemAdmin,
+  onUpdateState,
+}: SharedProps) {
   const isAr = language === 'ar';
-  const suppliers = state.suppliers.filter((s) => s.orgId === orgId);
+  const org = state.organizations.find((o) => o.id === orgId);
+  const canEdit = isSystemAdmin || !permissions || permissions.has('suppliers.edit');
+  const canDelete = isSystemAdmin || !permissions || permissions.has('suppliers.delete');
+  const allSuppliers = state.suppliers.filter((s) => s.orgId === orgId);
+  const [showArchived, setShowArchived] = useState(false);
+  const suppliers = showArchived ? allSuppliers : allSuppliers.filter((s) => s.isActive !== false);
+  const archivedCount = allSuppliers.filter((s) => s.isActive === false).length;
+
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [payDraft, setPayDraft] = useState<Record<string, string>>({});
   const [payMethod, setPayMethod] = useState<'cash' | 'bank'>('bank');
   const [stmtSupplierId, setStmtSupplierId] = useState<string | null>(null);
+  const [editingSup, setEditingSup] = useState<Supplier | null>(null);
+  const [editForm, setEditForm] = useState({
+    name: '',
+    contactPerson: '',
+    phone: '',
+    email: '',
+    address: '',
+    taxNo: '',
+    creditDays: '30',
+    notes: '',
+  });
+  const [confirmSup, setConfirmSup] = useState<Supplier | null>(null);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const payments = (state.vouchers ?? []).filter((v) => v.orgId === orgId && v.type === 'supplier_payment');
 
@@ -1056,7 +1409,23 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
     if (!name.trim()) return;
     onUpdateState(await addSupplier(state, { orgId, branchId, actor, name, phone, creditDays: 30 }));
     setName(''); setPhone('');
+    setFeedback({ ok: true, text: isAr ? 'تمت إضافة المورد بنجاح.' : 'Supplier added.' });
   };
+
+  const openEditSupplier = (s: Supplier) => {
+    setEditingSup(s);
+    setEditForm({
+      name: s.name,
+      contactPerson: s.contactPerson ?? '',
+      phone: s.phone ?? '',
+      email: s.email ?? '',
+      address: s.address ?? '',
+      taxNo: s.taxNo ?? '',
+      creditDays: String(s.creditDays ?? 30),
+      notes: s.notes ?? '',
+    });
+  };
+
   return (
     <div className="space-y-4">
       <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
@@ -1065,18 +1434,29 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
         <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة مورد' : 'Add Supplier'}</button>
       </form>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <select value={payMethod} onChange={(e) => setPayMethod(e.target.value as 'cash' | 'bank')} className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)]">
-            <option value="bank">{isAr ? 'السداد عبر: البنك (1020)' : 'Pay via: Bank (1020)'}</option>
-            <option value="cash">{isAr ? 'السداد عبر: الصندوق النقدي (1010)' : 'Pay via: Cashbox (1010)'}</option>
+            <option value="bank">{isAr ? 'السداد عبر: بنكي (1020)' : 'Pay via: Bank (1020)'}</option>
+            <option value="cash">{isAr ? 'السداد عبر: كاش (1010)' : 'Pay via: Cash (1010)'}</option>
           </select>
+          {archivedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium cursor-pointer"
+            >
+              {showArchived
+                ? isAr ? 'إخفاء المؤرشفين' : 'Hide Archived'
+                : isAr ? `إظهار المؤرشفين (${archivedCount})` : `Show Archived (${archivedCount})`}
+            </button>
+          )}
           <button
             type="button"
             onClick={() =>
               generateCsvDownload(
                 'suppliers.csv',
-                ['Supplier', 'Phone', 'Credit Days', 'Payable Balance SDG'],
-                suppliers.map((s) => [s.name, s.phone, s.creditDays, (s.balanceMinor / 100).toFixed(2)])
+                ['Supplier', 'Phone', 'Credit Days', 'Payable Balance SDG', 'Status'],
+                allSuppliers.map((s) => [s.name, s.phone, s.creditDays, (s.balanceMinor / 100).toFixed(2), s.isActive === false ? 'archived' : 'active'])
               )
             }
             className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium flex items-center gap-1 cursor-pointer"
@@ -1088,65 +1468,116 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
         {feedback && <span className={feedback.ok ? 'text-[#16A34A] font-medium' : 'text-[#DC2626] font-medium'}>{feedback.text}</span>}
       </div>
       <section className="surface-panel rounded-lg overflow-hidden">
-        <table className="w-full text-xs border-collapse">
-          <thead>
-            <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
-              <th className="py-2.5 px-4 text-start">{isAr ? 'المورد' : 'Supplier'}</th>
-              <th className="py-2.5 px-4 text-start">{isAr ? 'الهاتف' : 'Phone'}</th>
-              <th className="py-2.5 px-4 text-end">{isAr ? 'الرصيد الدائن (AP)' : 'Payable Balance'}</th>
-              <th className="py-2.5 px-4 text-end">{isAr ? 'سند صرف' : 'Pay'}</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-[var(--border-hairline)]">
-            {suppliers.map((s) => (
-              <tr key={s.id}>
-                <td className="py-2.5 px-4 font-semibold">{s.name}</td>
-                <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{s.phone}</td>
-                <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">{formatMoneyMinor(s.balanceMinor)}</td>
-                <td className="py-2.5 px-4 text-end whitespace-nowrap">
-                  <div className="inline-flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setStmtSupplierId(s.id)}
-                      className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
-                    >
-                      <FileText className="w-3.5 h-3.5" />
-                      {isAr ? 'كشف' : 'Statement'}
-                    </button>
-                    {s.balanceMinor > 0 && (
-                      <>
-                        <input
-                          type="number"
-                          step="0.01"
-                          placeholder={(s.balanceMinor / 100).toFixed(2)}
-                          value={payDraft[s.id] ?? ''}
-                          onChange={(e) => setPayDraft({ ...payDraft, [s.id]: e.target.value })}
-                          className="h-7 w-24 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
-                          dir="ltr"
-                        />
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs border-collapse">
+            <thead>
+              <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                <th className="py-2.5 px-4 text-start">{isAr ? 'المورد' : 'Supplier'}</th>
+                <th className="py-2.5 px-4 text-start">{isAr ? 'الهاتف' : 'Phone'}</th>
+                <th className="py-2.5 px-4 text-end">{isAr ? 'الرصيد الدائن (AP)' : 'Payable Balance'}</th>
+                <th className="py-2.5 px-4 text-end">{isAr ? 'الإجراءات' : 'Actions'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-hairline)]">
+              {suppliers.map((s) => {
+                const isInactive = s.isActive === false;
+                return (
+                  <tr key={s.id} className={isInactive ? 'opacity-65' : ''}>
+                    <td className="py-2.5 px-4">
+                      <div className="font-semibold flex items-center gap-2">
+                        <span>{s.name}</span>
+                        {isInactive && <span className="text-[11px] font-semibold text-[#D97706]">{isAr ? 'مؤرشف' : 'Archived'}</span>}
+                      </div>
+                      {(s.contactPerson || s.address) && (
+                        <div className="text-[11px] text-[var(--text-muted)]">
+                          {[s.contactPerson, s.address].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{s.phone}</td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">{formatMoneyMinor(s.balanceMinor)}</td>
+                    <td className="py-2.5 px-4 text-end whitespace-nowrap">
+                      <div className="inline-flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={async () => {
-                            const raw = payDraft[s.id];
-                            const amtMinor = raw ? Math.round(Number(raw) * 100) : s.balanceMinor;
-                            const res = await paySupplierBalance(state, { orgId, branchId, actor, supplierId: s.id, amountMinor: amtMinor, method: payMethod });
-                            if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
-                            onUpdateState(res.state);
-                            setPayDraft({ ...payDraft, [s.id]: '' });
-                            setFeedback({ ok: true, text: isAr ? 'تم سداد مستحقات المورد وترحيل سند الصرف.' : 'Supplier paid and AP voucher posted.' });
-                          }}
-                          className="h-7 px-2.5 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer"
+                          onClick={() => setStmtSupplierId(s.id)}
+                          className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
                         >
-                          {isAr ? 'سداد' : 'Pay'}
+                          <FileText className="w-3.5 h-3.5" />
+                          {isAr ? 'كشف' : 'Statement'}
                         </button>
-                      </>
-                    )}
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => openEditSupplier(s)}
+                            className="h-7 px-2 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] inline-flex items-center gap-1 text-[11px] cursor-pointer"
+                          >
+                            <Pencil className="w-3 h-3" />
+                            {isAr ? 'تعديل' : 'Edit'}
+                          </button>
+                        )}
+                        {canDelete && (
+                          isInactive ? (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await deleteOrDeactivateSupplier(state, { orgId, branchId, actor, supplierId: s.id, mode: 'reactivate' });
+                                if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+                                onUpdateState(res.state);
+                                setFeedback({ ok: true, text: isAr ? 'تمت إعادة تفعيل المورد.' : 'Supplier reactivated.' });
+                              }}
+                              className="h-7 px-2 rounded border border-[#16A34A]/40 text-[#16A34A] text-[11px] cursor-pointer"
+                            >
+                              {isAr ? 'تفعيل' : 'Restore'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmSup(s)}
+                              className="h-7 px-2 rounded border border-[var(--border-hairline)] text-[#DC2626] hover:bg-[#DC2626]/5 inline-flex items-center gap-1 text-[11px] cursor-pointer"
+                              title={isAr ? 'حذف المورد' : 'Delete Supplier'}
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              {isAr ? 'حذف' : 'Delete'}
+                            </button>
+                          )
+                        )}
+                        {!isInactive && s.balanceMinor > 0 && (
+                          <>
+                            <input
+                              type="number"
+                              step="0.01"
+                              placeholder={(s.balanceMinor / 100).toFixed(2)}
+                              value={payDraft[s.id] ?? ''}
+                              onChange={(e) => setPayDraft({ ...payDraft, [s.id]: e.target.value })}
+                              className="h-7 w-24 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+                              dir="ltr"
+                            />
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const raw = payDraft[s.id];
+                                const amtMinor = raw ? Math.round(Number(raw) * 100) : s.balanceMinor;
+                                const res = await paySupplierBalance(state, { orgId, branchId, actor, supplierId: s.id, amountMinor: amtMinor, method: payMethod });
+                                if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+                                onUpdateState(res.state);
+                                setPayDraft({ ...payDraft, [s.id]: '' });
+                                setFeedback({ ok: true, text: isAr ? 'تم سداد مستحقات المورد وترحيل سند الصرف.' : 'Supplier paid and AP voucher posted.' });
+                              }}
+                              className="h-7 px-2.5 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer"
+                            >
+                              {isAr ? 'سداد' : 'Pay'}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       </section>
       {payments.length > 0 && (
         <section className="surface-panel rounded-lg overflow-hidden">
@@ -1163,8 +1594,136 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
           </div>
         </section>
       )}
+      {editingSup && (
+        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setEditingSup(null)}>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const res = await updateSupplierDetails(state, {
+                orgId,
+                branchId,
+                actor,
+                supplierId: editingSup.id,
+                name: editForm.name,
+                contactPerson: editForm.contactPerson,
+                phone: editForm.phone,
+                email: editForm.email,
+                address: editForm.address,
+                taxNo: editForm.taxNo,
+                creditDays: Number(editForm.creditDays) || 0,
+                notes: editForm.notes,
+              });
+              if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+              onUpdateState(res.state);
+              setEditingSup(null);
+              setFeedback({ ok: true, text: isAr ? 'تم تحديث بيانات المورد دون تعديل الفواتير التاريخية.' : 'Supplier details updated; historical invoices preserved.' });
+            }}
+            className="surface-panel rounded-lg max-w-lg w-full p-5 space-y-3 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-2.5">
+              <h3 className="text-sm font-bold">{isAr ? 'تعديل بيانات المورد' : 'Edit Supplier Details'}</h3>
+              <button type="button" onClick={() => setEditingSup(null)} className="h-7 w-7 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1 sm:col-span-2">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'اسم المورد *' : 'Supplier Name *'}</label>
+                <input required value={editForm.name} onChange={(e) => setEditForm({ ...editForm, name: e.target.value })} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'الشخص المسؤول' : 'Contact Person'}</label>
+                <input value={editForm.contactPerson} onChange={(e) => setEditForm({ ...editForm, contactPerson: e.target.value })} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'رقم الهاتف' : 'Phone'}</label>
+                <input value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'البريد الإلكتروني' : 'Email'}</label>
+                <input type="email" value={editForm.email} onChange={(e) => setEditForm({ ...editForm, email: e.target.value })} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'أيام السداد (آجل)' : 'Credit Days'}</label>
+                <input type="number" min="0" value={editForm.creditDays} onChange={(e) => setEditForm({ ...editForm, creditDays: e.target.value })} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'العنوان' : 'Address'}</label>
+                <input value={editForm.address} onChange={(e) => setEditForm({ ...editForm, address: e.target.value })} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+              </div>
+              <div className="space-y-1">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'الرقم الضريبي' : 'Tax No'}</label>
+                <input value={editForm.taxNo} onChange={(e) => setEditForm({ ...editForm, taxNo: e.target.value })} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <label className="block text-[var(--text-muted)]">{isAr ? 'ملاحظات' : 'Notes'}</label>
+                <input value={editForm.notes} onChange={(e) => setEditForm({ ...editForm, notes: e.target.value })} className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditingSup(null)} className="h-8 px-3 rounded border border-[var(--border-hairline)] cursor-pointer">{isAr ? 'إلغاء' : 'Cancel'}</button>
+              <button type="submit" className="h-8 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'حفظ التعديلات' : 'Save Changes'}</button>
+            </div>
+          </form>
+        </div>
+      )}
+      {confirmSup && (() => {
+        const linked = hasSupplierTransactions(state, orgId, confirmSup.id);
+        return (
+          <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setConfirmSup(null)}>
+            <div className="surface-panel rounded-lg max-w-md w-full p-5 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
+              <h3 className="text-sm font-bold text-[#DC2626]">
+                {linked
+                  ? isAr ? 'حذف المورد محظور — أرشفة آمنة' : 'Deletion Blocked — Archive Supplier'
+                  : isAr ? 'تأكيد حذف المورد' : 'Confirm Delete Supplier'}
+              </h3>
+              <p className="text-[var(--text-secondary)]">
+                {linked
+                  ? isAr
+                    ? `المورد "${confirmSup.name}" مرتبط بفواتير مشتريات أو سندات سداد أو رصيد مالي. حفاظاً على البيانات التاريخية لا يمكن حذفه نهائياً، يمكنك إيقافه / أرشفته وسيظل ظاهراً في التقارير السابقة.`
+                    : `Supplier "${confirmSup.name}" is linked to purchase invoices, payments, or a balance. Permanent deletion is blocked; archive instead to keep historical reports intact.`
+                  : isAr
+                    ? `هل أنت متأكد من حذف المورد "${confirmSup.name}"؟ لا توجد حركات مالية مرتبطة به.`
+                    : `Permanently delete unlinked supplier "${confirmSup.name}"?`}
+              </p>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setConfirmSup(null)} className="h-8 px-3 rounded border border-[var(--border-hairline)] cursor-pointer">{isAr ? 'إلغاء' : 'Cancel'}</button>
+                {linked ? (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await deleteOrDeactivateSupplier(state, { orgId, branchId, actor, supplierId: confirmSup.id, mode: 'deactivate' });
+                      if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+                      onUpdateState(res.state);
+                      setConfirmSup(null);
+                      setFeedback({ ok: true, text: isAr ? 'تم إيقاف وأرشفة المورد مع حفظ جميع فواتيره السابقة.' : 'Supplier archived with all historical invoices intact.' });
+                    }}
+                    className="h-8 px-4 rounded bg-[#D97706] text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Archive className="w-3.5 h-3.5" />
+                    {isAr ? 'إيقاف / أرشفة' : 'Archive Supplier'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await deleteOrDeactivateSupplier(state, { orgId, branchId, actor, supplierId: confirmSup.id, mode: 'delete' });
+                      if (!res.ok) { setFeedback({ ok: false, text: res.error }); return; }
+                      onUpdateState(res.state);
+                      setConfirmSup(null);
+                      setFeedback({ ok: true, text: isAr ? 'تم حذف المورد بنجاح.' : 'Supplier deleted.' });
+                    }}
+                    className="h-8 px-4 rounded bg-[#DC2626] text-white font-semibold cursor-pointer"
+                  >
+                    {isAr ? 'حذف نهائي' : 'Delete'}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {stmtSupplierId && (() => {
-        const sup = suppliers.find((x) => x.id === stmtSupplierId);
+        const sup = allSuppliers.find((x) => x.id === stmtSupplierId);
         if (!sup) return null;
         const rows = [
           ...state.purchases
@@ -1172,9 +1731,9 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
             .map((p) => ({
               date: p.createdAt,
               ref: p.invoiceNo,
-              desc: `${isAr ? 'فاتورة مشتريات' : 'Purchase Invoice'} (${p.paymentMethod})`,
+              desc: `${isAr ? 'فاتورة مشتريات' : 'Purchase Invoice'} (${getPaymentMethodLabel(p.paymentMethod, language)})`,
               debitMinor: 0,
-              creditMinor: p.paymentMethod === 'credit' ? p.totalMinor : 0,
+              creditMinor: p.paymentMethod === 'credit' ? p.totalMinor : (p.remainingBalanceMinor ?? 0),
             })),
           ...(state.purchaseReturns ?? [])
             .filter((r) => r.orgId === orgId && r.supplierId === sup.id)
@@ -1190,19 +1749,16 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
             .map((v) => ({
               date: v.createdAt,
               ref: v.voucherNo,
-              desc: `${isAr ? 'سند سداد' : 'Supplier Payment'} (${v.paymentMethod})`,
+              desc: `${isAr ? 'سند سداد' : 'Supplier Payment'} (${getPaymentMethodLabel(v.paymentMethod, language)})`,
               debitMinor: v.amountMinor,
               creditMinor: 0,
             })),
         ].sort((a, b) => a.date.localeCompare(b.date));
         return (
           <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setStmtSupplierId(null)}>
-            <div className="surface-panel rounded-lg max-w-2xl w-full max-h-[82vh] flex flex-col overflow-hidden text-xs" onClick={(e) => e.stopPropagation()}>
-              <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-sm font-bold">{isAr ? `كشف حساب مورد: ${sup.name}` : `Supplier Statement: ${sup.name}`}</div>
-                  <div className="font-mono text-[var(--text-muted)]" dir="ltr">{isAr ? 'الرصيد الدائن (AP):' : 'Payable Balance:'} {formatMoneyMinor(sup.balanceMinor)}</div>
-                </div>
+            <div className="surface-panel rounded-lg max-w-2xl w-full max-h-[85vh] flex flex-col overflow-hidden text-xs" onClick={(e) => e.stopPropagation()}>
+              <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2 no-print">
+                <div className="font-mono text-[var(--text-muted)]" dir="ltr">{isAr ? 'الرصيد الدائن (AP):' : 'Payable Balance:'} {formatMoneyMinor(sup.balanceMinor)}</div>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -1215,7 +1771,14 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
                   <button type="button" onClick={() => setStmtSupplierId(null)} className="h-8 w-8 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"><X className="w-3.5 h-3.5" /></button>
                 </div>
               </div>
-              <div className="overflow-y-auto p-4">
+              <div className="overflow-y-auto p-5 space-y-3">
+                <PrintDocumentHeader
+                  branding={branding}
+                  org={org}
+                  language={language}
+                  documentTitle={isAr ? 'كشف حساب شهري — مورد' : 'Monthly Supplier Statement'}
+                  subtitle={`${sup.name} · ${isAr ? 'الرصيد الدائن:' : 'Payable:'} ${formatMoneyMinor(sup.balanceMinor)}`}
+                />
                 {rows.length === 0 ? (
                   <div className="py-8 text-center text-[var(--text-muted)]">{isAr ? 'لا توجد حركات مسجلة لهذا المورد بعد.' : 'No transactions recorded for this supplier yet.'}</div>
                 ) : (
@@ -1242,6 +1805,7 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
                     </tbody>
                   </table>
                 )}
+                <PrintDocumentFooter branding={branding} language={language} />
               </div>
             </div>
           </div>
@@ -1251,8 +1815,9 @@ export function SuppliersView({ state, language, orgId, branchId, actor, onUpdat
   );
 }
 
-export function PrescriptionsView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+export function PrescriptionsView({ state, language, orgId, branchId, actor, branding, onUpdateState }: SharedProps) {
   const isAr = language === 'ar';
+  const org = state.organizations.find((o) => o.id === orgId);
   const rxs = state.prescriptions.filter((r) => r.orgId === orgId);
   const products = state.products.filter((p) => p.orgId === orgId);
   const [patient, setPatient] = useState('');
@@ -1341,7 +1906,15 @@ export function PrescriptionsView({ state, language, orgId, branchId, actor, onU
         const prod = products.find((x) => x.id === printedRx.productId);
         return (
           <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true" onClick={() => setLabelRxId(null)}>
-            <div className="surface-panel rounded-lg max-w-sm w-full p-5 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
+            <div className="surface-panel rounded-lg max-w-md w-full p-5 space-y-3 text-xs" onClick={(e) => e.stopPropagation()}>
+              <PrintDocumentHeader
+                branding={branding}
+                org={org}
+                language={language}
+                documentTitle={isAr ? 'وصفة طبية / ملصق صرف' : 'Prescription / Dispense Label'}
+                referenceNo={printedRx.rxNo}
+                printDate={printedRx.createdAt.slice(0, 10)}
+              />
               <div className="bg-white text-black border border-neutral-300 rounded p-4 space-y-2">
                 <div className="flex justify-between font-mono text-[10px] border-b border-neutral-200 pb-1">
                   <span>{printedRx.rxNo}</span>
@@ -1352,7 +1925,8 @@ export function PrescriptionsView({ state, language, orgId, branchId, actor, onU
                 <div className="border-t border-neutral-200 pt-2 text-[12px] font-medium">{printedRx.dosageNote}</div>
                 <div className="text-[10px] text-neutral-600">{isAr ? 'الطبيب:' : 'Dr.'} {printedRx.doctorName}</div>
               </div>
-              <div className="flex justify-end gap-2">
+              <PrintDocumentFooter branding={branding} language={language} />
+              <div className="flex justify-end gap-2 no-print">
                 <button type="button" onClick={() => window.print()} className="h-8 px-3 rounded border border-[var(--border-hairline)] flex items-center gap-1 cursor-pointer"><Printer className="w-3.5 h-3.5" />{isAr ? 'طباعة' : 'Print'}</button>
                 <button type="button" onClick={() => setLabelRxId(null)} className="h-8 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إغلاق' : 'Close'}</button>
               </div>

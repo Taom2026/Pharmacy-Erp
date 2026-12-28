@@ -6,8 +6,17 @@ import { Language, Organization, RoleId, Theme } from '../types/erp';
  */
 export const SYSTEM_BRAND = Object.freeze({
   name: 'TOM Pharmacy ERP',
-  version: '0.4.5',
+  version: '0.4.6',
 } as const);
+
+export const NEUTRAL_APP_NAME_AR = 'نظام إدارة الصيدليات';
+export const NEUTRAL_APP_NAME_EN = 'Pharmacy Management System';
+
+const LEGACY_PLACEHOLDER_BRANDS = new Set([
+  'مجموعة صيدليات النيل للرعاية',
+  'مؤسسة صيدليات النيل النموذجية',
+  'nile care pharmacy group',
+]);
 
 export function canManageOrgBranding(roleId: RoleId | undefined | null): boolean {
   return roleId === 'owner' || roleId === 'chain_admin';
@@ -31,6 +40,12 @@ export interface PharmacyBranding {
   accentPreset: AccentPresetId;
   backdropStyle: LoginBackdropStyle;
   showVersionBadge: boolean;
+  addressAr?: string;
+  addressEn?: string;
+  phone?: string;
+  secondaryPhone?: string;
+  showDocHeader?: boolean;
+  showDocFooter?: boolean;
   updatedAt: string;
 }
 
@@ -131,6 +146,12 @@ export const DEFAULT_BRANDING: PharmacyBranding = {
   accentPreset: 'teal',
   backdropStyle: 'photo',
   showVersionBadge: true,
+  addressAr: '',
+  addressEn: '',
+  phone: '',
+  secondaryPhone: '',
+  showDocHeader: true,
+  showDocFooter: true,
   updatedAt: new Date(0).toISOString(),
 };
 
@@ -190,6 +211,12 @@ export function loadBranding(): PharmacyBranding {
         typeof parsed.showVersionBadge === 'boolean'
           ? parsed.showVersionBadge
           : DEFAULT_BRANDING.showVersionBadge,
+      addressAr: sanitizeText(parsed.addressAr, 160, ''),
+      addressEn: sanitizeText(parsed.addressEn, 160, ''),
+      phone: sanitizeText(parsed.phone, 40, ''),
+      secondaryPhone: sanitizeText(parsed.secondaryPhone, 40, ''),
+      showDocHeader: typeof parsed.showDocHeader === 'boolean' ? parsed.showDocHeader : true,
+      showDocFooter: typeof parsed.showDocFooter === 'boolean' ? parsed.showDocFooter : true,
       updatedAt:
         typeof parsed.updatedAt === 'string' ? parsed.updatedAt : DEFAULT_BRANDING.updatedAt,
     };
@@ -209,6 +236,12 @@ export function saveBranding(branding: PharmacyBranding): void {
     taglineEn: sanitizeText(branding.taglineEn, 220, DEFAULT_BRANDING.taglineEn).trim(),
     supportNoteAr: sanitizeText(branding.supportNoteAr, 120, '').trim(),
     supportNoteEn: sanitizeText(branding.supportNoteEn, 120, '').trim(),
+    addressAr: sanitizeText(branding.addressAr, 160, '').trim(),
+    addressEn: sanitizeText(branding.addressEn, 160, '').trim(),
+    phone: sanitizeText(branding.phone, 40, '').trim(),
+    secondaryPhone: sanitizeText(branding.secondaryPhone, 40, '').trim(),
+    showDocHeader: branding.showDocHeader !== false,
+    showDocFooter: branding.showDocFooter !== false,
     logoDataUrl: sanitizeRasterDataUrl(branding.logoDataUrl),
     updatedAt: new Date().toISOString(),
   };
@@ -236,12 +269,52 @@ export function resolveBrandName(
 ): string {
   if (language === 'ar') {
     if (branding.customNameAr.trim()) return branding.customNameAr.trim();
-    if (org?.nameAr) return org.nameAr;
-    return SYSTEM_BRAND.name;
+    const orgName = org?.nameAr?.trim();
+    if (orgName && !LEGACY_PLACEHOLDER_BRANDS.has(orgName.toLowerCase())) return orgName;
+    return NEUTRAL_APP_NAME_AR;
   }
   if (branding.customNameEn.trim()) return branding.customNameEn.trim();
-  if (org?.nameEn) return org.nameEn;
-  return SYSTEM_BRAND.name;
+  const orgName = org?.nameEn?.trim();
+  if (orgName && !LEGACY_PLACEHOLDER_BRANDS.has(orgName.toLowerCase())) return orgName;
+  return NEUTRAL_APP_NAME_EN;
+}
+
+export interface ResolvedDocumentIdentity {
+  pharmacyName: string;
+  logoDataUrl: string | null;
+  address: string;
+  phone: string;
+  secondaryPhone: string;
+  showHeader: boolean;
+  showFooter: boolean;
+}
+
+/**
+ * Single source of truth for printed document headers & footers (invoices, statements, vouchers).
+ * Falls back cleanly to printer config address/phone only when branding fields are blank.
+ */
+export function resolveDocumentIdentity(
+  branding: PharmacyBranding,
+  org: Organization | undefined,
+  language: Language,
+  fallback?: { pharmacyAddress?: string; pharmacyPhone?: string }
+): ResolvedDocumentIdentity {
+  const isAr = language === 'ar';
+  const address = (isAr ? branding.addressAr : branding.addressEn)?.trim()
+    || (isAr ? branding.addressEn : branding.addressAr)?.trim()
+    || fallback?.pharmacyAddress?.trim()
+    || '';
+  const phone = branding.phone?.trim() || fallback?.pharmacyPhone?.trim() || '';
+  const secondaryPhone = branding.secondaryPhone?.trim() || '';
+  return {
+    pharmacyName: resolveBrandName(branding, org, language),
+    logoDataUrl: branding.logoDataUrl,
+    address,
+    phone,
+    secondaryPhone,
+    showHeader: branding.showDocHeader !== false,
+    showFooter: branding.showDocFooter !== false,
+  };
 }
 
 export function validateAndReadLogoFile(

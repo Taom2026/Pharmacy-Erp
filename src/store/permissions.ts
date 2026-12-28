@@ -13,20 +13,21 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   // Dashboard
   { id: 'dashboard.view', group: 'dashboard', groupLabelAr: 'لوحة التحكم', groupLabelEn: 'Dashboard', labelAr: 'عرض لوحة التحكم', labelEn: 'View dashboard' },
 
-  // Products
-  { id: 'products.view', group: 'products', groupLabelAr: 'الأصناف والأدوية', groupLabelEn: 'Products & Medicines', labelAr: 'عرض الأصناف', labelEn: 'View products' },
-  { id: 'products.add', group: 'products', groupLabelAr: 'الأصناف والأدوية', groupLabelEn: 'Products & Medicines', labelAr: 'إضافة أصناف', labelEn: 'Add products' },
-  { id: 'products.edit', group: 'products', groupLabelAr: 'الأصناف والأدوية', groupLabelEn: 'Products & Medicines', labelAr: 'تعديل الأصناف', labelEn: 'Edit products' },
-  { id: 'products.delete', group: 'products', groupLabelAr: 'الأصناف والأدوية', groupLabelEn: 'Products & Medicines', labelAr: 'حذف الأصناف', labelEn: 'Delete products' },
-  { id: 'products.view_cost', group: 'products', groupLabelAr: 'الأصناف والأدوية', groupLabelEn: 'Products & Medicines', labelAr: 'عرض أسعار الشراء والتكلفة', labelEn: 'View purchase prices' },
-  { id: 'products.edit_price', group: 'products', groupLabelAr: 'الأصناف والأدوية', groupLabelEn: 'Products & Medicines', labelAr: 'تعديل أسعار البيع', labelEn: 'Change selling prices' },
+  // Products (Medicines & Products)
+  { id: 'products.view', group: 'products', groupLabelAr: 'الأدوية والمستحضرات', groupLabelEn: 'Medicines & Products', labelAr: 'عرض الأدوية والمستحضرات', labelEn: 'View medicines & products' },
+  { id: 'products.add', group: 'products', groupLabelAr: 'الأدوية والمستحضرات', groupLabelEn: 'Medicines & Products', labelAr: 'إضافة أدوية ومستحضرات', labelEn: 'Add medicines & products' },
+  { id: 'products.edit', group: 'products', groupLabelAr: 'الأدوية والمستحضرات', groupLabelEn: 'Medicines & Products', labelAr: 'تعديل الأدوية والمستحضرات', labelEn: 'Edit medicines & products' },
+  { id: 'products.delete', group: 'products', groupLabelAr: 'الأدوية والمستحضرات', groupLabelEn: 'Medicines & Products', labelAr: 'حذف الأدوية والمستحضرات', labelEn: 'Delete medicines & products' },
+  { id: 'products.view_cost', group: 'products', groupLabelAr: 'الأدوية والمستحضرات', groupLabelEn: 'Medicines & Products', labelAr: 'عرض أسعار الشراء والتكلفة', labelEn: 'View purchase prices' },
+  { id: 'products.edit_price', group: 'products', groupLabelAr: 'الأدوية والمستحضرات', groupLabelEn: 'Medicines & Products', labelAr: 'تعديل أسعار البيع', labelEn: 'Change selling prices' },
 
   // Inventory
   { id: 'inventory.view', group: 'inventory', groupLabelAr: 'المخزون', groupLabelEn: 'Inventory', labelAr: 'عرض المخزون', labelEn: 'View inventory' },
   { id: 'inventory.add', group: 'inventory', groupLabelAr: 'المخزون', groupLabelEn: 'Inventory', labelAr: 'إضافة رصيد مخزني', labelEn: 'Add stock' },
   { id: 'inventory.adjust', group: 'inventory', groupLabelAr: 'المخزون', groupLabelEn: 'Inventory', labelAr: 'تسوية المخزون', labelEn: 'Adjust stock' },
   { id: 'inventory.transfer', group: 'inventory', groupLabelAr: 'المخزون', groupLabelEn: 'Inventory', labelAr: 'تحويل بين الفروع', labelEn: 'Transfer stock' },
-  { id: 'inventory.view_valuation', group: 'inventory', groupLabelAr: 'المخزون', groupLabelEn: 'Inventory', labelAr: 'عرض تقييم المخزون', labelEn: 'View stock valuation' },
+  { id: 'inventory.view_valuation', group: 'inventory', groupLabelAr: 'إدارة المخزون', groupLabelEn: 'Inventory Management', labelAr: 'عرض تقييم المخزون', labelEn: 'View stock valuation' },
+  { id: 'inventory.edit_expiry', group: 'inventory', groupLabelAr: 'إدارة المخزون', groupLabelEn: 'Inventory Management', labelAr: 'تعديل تاريخ صلاحية التشغيلة', labelEn: 'Edit batch expiry date' },
 
   // Purchases
   { id: 'purchases.view', group: 'purchases', groupLabelAr: 'المشتريات', groupLabelEn: 'Purchases', labelAr: 'عرض المشتريات', labelEn: 'View purchases' },
@@ -49,9 +50,10 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   { id: 'customers.edit', group: 'customers', groupLabelAr: 'العملاء', groupLabelEn: 'Customers', labelAr: 'تعديل العملاء', labelEn: 'Edit customers' },
 
   // Suppliers
-  { id: 'suppliers.view', group: 'suppliers', groupLabelAr: 'الموردون', groupLabelEn: 'Suppliers', labelAr: 'عرض الموردين', labelEn: 'View suppliers' },
-  { id: 'suppliers.create', group: 'suppliers', groupLabelAr: 'الموردين', groupLabelEn: 'Suppliers', labelAr: 'إضافة موردين', labelEn: 'Add suppliers' },
-  { id: 'suppliers.edit', group: 'suppliers', groupLabelAr: 'الموردين', groupLabelEn: 'Suppliers', labelAr: 'تعديل الموردين', labelEn: 'Edit suppliers' },
+  { id: 'suppliers.view', group: 'suppliers', groupLabelAr: 'مورّدو الأدوية', groupLabelEn: 'Medicine Suppliers', labelAr: 'عرض الموردين', labelEn: 'View suppliers' },
+  { id: 'suppliers.create', group: 'suppliers', groupLabelAr: 'مورّدو الأدوية', groupLabelEn: 'Medicine Suppliers', labelAr: 'إضافة موردين', labelEn: 'Add suppliers' },
+  { id: 'suppliers.edit', group: 'suppliers', groupLabelAr: 'مورّدو الأدوية', groupLabelEn: 'Medicine Suppliers', labelAr: 'تعديل الموردين', labelEn: 'Edit suppliers' },
+  { id: 'suppliers.delete', group: 'suppliers', groupLabelAr: 'مورّدو الأدوية', groupLabelEn: 'Medicine Suppliers', labelAr: 'حذف أو إيقاف الموردين', labelEn: 'Delete or deactivate suppliers' },
 
   // Prescriptions
   { id: 'prescriptions.view', group: 'prescriptions', groupLabelAr: 'الوصفات الطبية', groupLabelEn: 'Prescriptions', labelAr: 'عرض الوصفات', labelEn: 'View prescriptions' },
@@ -63,10 +65,11 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   { id: 'accounting.edit_journal', group: 'accounting', groupLabelAr: 'المحاسبة والقيود', groupLabelEn: 'Accounting', labelAr: 'تعديل أو عكس القيود', labelEn: 'Edit/reverse entries' },
   { id: 'accounting.view_statements', group: 'accounting', groupLabelAr: 'المحاسبة والقيود', groupLabelEn: 'Accounting', labelAr: 'عرض القوائم المالية', labelEn: 'View financial statements' },
 
-  // Cashboxes & Banks
-  { id: 'cashboxes.view', group: 'cashboxes', groupLabelAr: 'الصناديق', groupLabelEn: 'Cashboxes', labelAr: 'عرض أرصدة الصناديق', labelEn: 'View cashbox balances' },
-  { id: 'cashboxes.transact', group: 'cashboxes', groupLabelAr: 'الصناديق', groupLabelEn: 'Cashboxes', labelAr: 'تسجيل حركات الصندوق', labelEn: 'Record cashbox transactions' },
-  { id: 'cashboxes.settle', group: 'cashboxes', groupLabelAr: 'الصناديق', groupLabelEn: 'Cashboxes', labelAr: 'إقفال وتسوية الورديات', labelEn: 'Manage shift settlements' },
+  // Cash Vaults & Banks
+  { id: 'cashboxes.view', group: 'cashboxes', groupLabelAr: 'الخزن النقدية', groupLabelEn: 'Cash Vaults', labelAr: 'عرض أرصدة الخزن', labelEn: 'View cash vault balances' },
+  { id: 'cashboxes.transact', group: 'cashboxes', groupLabelAr: 'الخزن النقدية', groupLabelEn: 'Cash Vaults', labelAr: 'تسجيل حركات الخزنة', labelEn: 'Record cash vault transactions' },
+  { id: 'cashboxes.settle', group: 'cashboxes', groupLabelAr: 'الخزن النقدية', groupLabelEn: 'Cash Vaults', labelAr: 'إقفال وتسوية الورديات', labelEn: 'Manage shift settlements' },
+  { id: 'cashboxes.manage', group: 'cashboxes', groupLabelAr: 'الخزن النقدية', groupLabelEn: 'Cash Vaults', labelAr: 'إنشاء وتعديل الخزن النقدية', labelEn: 'Create & manage cash vaults' },
 
   { id: 'banks.view', group: 'banks', groupLabelAr: 'الحسابات البنكية', groupLabelEn: 'Bank Accounts', labelAr: 'عرض أرصدة البنوك', labelEn: 'View bank balances' },
   { id: 'banks.transact', group: 'banks', groupLabelAr: 'الحسابات البنكية', groupLabelEn: 'Bank Accounts', labelAr: 'تسجيل حركات بنكية', labelEn: 'Record bank transactions' },
@@ -109,7 +112,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
   branch_manager: [
     'dashboard.view',
     'products.view', 'products.add', 'products.edit', 'products.view_cost', 'products.edit_price',
-    'inventory.view', 'inventory.add', 'inventory.adjust', 'inventory.transfer', 'inventory.view_valuation',
+    'inventory.view', 'inventory.add', 'inventory.adjust', 'inventory.transfer', 'inventory.view_valuation', 'inventory.edit_expiry',
     'purchases.view', 'purchases.create', 'purchases.approve', 'purchases.edit',
     'sales.pos_access', 'sales.create', 'sales.discount', 'sales.return', 'sales.view_reports',
     'customers.view', 'customers.create', 'customers.edit',
@@ -154,9 +157,9 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
   inventory_manager: [
     'dashboard.view',
     'products.view', 'products.add', 'products.edit', 'products.view_cost',
-    'inventory.view', 'inventory.add', 'inventory.adjust', 'inventory.transfer', 'inventory.view_valuation',
+    'inventory.view', 'inventory.add', 'inventory.adjust', 'inventory.transfer', 'inventory.view_valuation', 'inventory.edit_expiry',
     'purchases.view', 'purchases.create', 'purchases.edit',
-    'suppliers.view', 'suppliers.create',
+    'suppliers.view', 'suppliers.create', 'suppliers.edit',
     'reports.view',
   ],
   auditor: [

@@ -194,7 +194,7 @@ export const translations: Record<Language, Translations> = {
       keepOpen: 'العودة إلى مساحة العمل',
     },
     header: {
-      orgName: 'مؤسسة صيدليات النيل النموذجية',
+      orgName: 'نظام إدارة الصيدليات',
       branchLabel: 'الفرع الرئيسي · الخرطوم',
       rolePreview: 'معاينة الصلاحيات',
       languageToggle: 'English',
@@ -526,7 +526,7 @@ export const translations: Record<Language, Translations> = {
       keepOpen: 'Return to Workspace',
     },
     header: {
-      orgName: 'Nile Care Pharmacy Group',
+      orgName: 'Pharmacy Management System',
       branchLabel: 'Main Branch · Khartoum',
       rolePreview: 'Role View',
       languageToggle: 'العربية',

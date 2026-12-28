@@ -307,6 +307,89 @@ export function BrandingCustomizerModal({
                 </div>
               </div>
 
+              {/* Unified printed document identity fields */}
+              <div className="border-t border-[var(--border-hairline)] pt-4 space-y-3">
+                <div className="text-xs font-semibold text-[var(--text-secondary)]">
+                  {isAr ? 'بيانات هوية الصيدلية على الفواتير وكشوف الحساب الشهرية' : 'Pharmacy Identity for Invoices & Monthly Statements'}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-[var(--text-muted)]">
+                      {isAr ? 'العنوان (عربي)' : 'Address (Arabic)'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={160}
+                      dir="rtl"
+                      value={draft.addressAr ?? ''}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, addressAr: e.target.value }))}
+                      placeholder={isAr ? 'المدينة / الشارع / المبنى' : 'City / Street'}
+                      className="w-full h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-[var(--text-muted)]">
+                      {isAr ? 'العنوان (إنجليزي)' : 'Address (English)'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={160}
+                      dir="ltr"
+                      value={draft.addressEn ?? ''}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, addressEn: e.target.value }))}
+                      placeholder="City / Street"
+                      className="w-full h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-[var(--text-muted)]">
+                      {isAr ? 'رقم الهاتف الرئيسي' : 'Primary Phone'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={40}
+                      dir="ltr"
+                      value={draft.phone ?? ''}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, phone: e.target.value }))}
+                      placeholder="+249 ..."
+                      className="w-full h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-[var(--text-muted)]">
+                      {isAr ? 'رقم تواصل إضافي (اختياري)' : 'Secondary Phone (optional)'}
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={40}
+                      dir="ltr"
+                      value={draft.secondaryPhone ?? ''}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, secondaryPhone: e.target.value }))}
+                      placeholder="+249 ..."
+                      className="w-full h-9 px-3 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-mono"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-5 pt-1 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.showDocHeader !== false}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, showDocHeader: e.target.checked }))}
+                    />
+                    <span>{isAr ? 'إظهار ترويسة الصيدلية في المطبوعات' : 'Show pharmacy header on printed docs'}</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.showDocFooter !== false}
+                      onChange={(e) => setDraft((prev) => ({ ...prev, showDocFooter: e.target.checked }))}
+                    />
+                    <span>{isAr ? 'إظهار تذييل النظام والشركة المطوّرة' : 'Show system & developer footer'}</span>
+                  </label>
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <label className="block text-xs font-semibold text-[var(--text-secondary)]">
@@ -469,7 +552,9 @@ export function BrandingCustomizerModal({
                       {isAr ? 'إظهار رقم الإصدار في شاشة الدخول' : 'Show Version Label on Login'}
                     </div>
                     <div className="text-[11px] text-[var(--text-muted)]">
-                      {isAr ? 'يعرض v0.4.5 بهدوء أسفل اللوحة التعريفية.' : 'Quietly displays v0.4.5 in the panel footer.'}
+                      {isAr
+                        ? `يعرض v${SYSTEM_BRAND.version} بهدوء أسفل اللوحة التعريفية.`
+                        : `Quietly displays v${SYSTEM_BRAND.version} in the panel footer.`}
                     </div>
                   </div>
                   <input

@@ -10,12 +10,15 @@ import {
   AuditLogEntry,
   BankAccount,
   Branch,
+  Cashbox,
   Customer,
   Employee,
   ErpState,
+  ExpiryDateChangeRecord,
   InventoryBatch,
   JournalEntry,
   JournalLine,
+  Language,
   Organization,
   PaymentVoucher,
   PermissionId,
@@ -1998,15 +2001,28 @@ export async function updateProduct(
 
 export async function addProductValidated(
   state: ErpState,
-  input: Omit<Product, 'id' | 'version'> & { actor: string; branchId: string }
-): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
-  const bc = input.barcode.trim();
-  if (!bc) return { ok: false, error: 'Barcode is required' };
-  const duplicate = state.products.some((p) => p.orgId === input.orgId && p.barcode === bc);
-  if (duplicate) return { ok: false, error: `Duplicate barcode (${bc}) in organization catalog` };
-  if (input.salePriceMinor <= 0) return { ok: false, error: 'Sale price must be greater than zero' };
-  const next = await addProduct(state, { ...input, barcode: bc });
-  return { ok: true, state: next };
+  input: Omit<Product, 'id' | 'version'> & { actor: string; branchId: string; allowEmptyBarcode?: boolean }
+): Promise<{ ok: true; state: ErpState; product: Product } | { ok: false; error: string }> {
+  const { allowEmptyBarcode, ...productInput } = input;
+  const bc = productInput.barcode.trim();
+  if (!bc && !allowEmptyBarcode) return { ok: false, error: 'Barcode is required' };
+  if (bc) {
+    const needle = bc.toLowerCase();
+    const duplicate = state.products.find((p) => {
+      if (p.orgId !== productInput.orgId) return false;
+      if (p.barcode && p.barcode.trim().toLowerCase() === needle) return true;
+      if ((p.altBarcodes ?? []).some((b) => b.trim().toLowerCase() === needle)) return true;
+      if ((p.packageUnits ?? []).some((u) => u.barcode.trim().toLowerCase() === needle)) return true;
+      return false;
+    });
+    if (duplicate) {
+      return { ok: false, error: `Duplicate barcode (${bc}) already assigned to ${duplicate.tradeNameAr}` };
+    }
+  }
+  if (productInput.salePriceMinor <= 0) return { ok: false, error: 'Sale price must be greater than zero' };
+  const next = await addProduct(state, { ...productInput, barcode: bc });
+  const created = next.products[0];
+  return { ok: true, state: next, product: created };
 }
 
 export async function addBranchLicensed(
@@ -3816,4 +3832,868 @@ export async function registerAltBarcodeForProduct(
     },
   };
 }
+
+// =============================================================================
+// Expiry Date Validation & Batch-Level Correction (with immutable audit log)
+// =============================================================================
+
+export function isValidIsoCalendarDate(value: string): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1990 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  return (
+    check.getUTCFullYear() === year &&
+    check.getUTCMonth() === month - 1 &&
+    check.getUTCDate() === day
+  );
+}
+
+export async function updateBatchExpiryDate(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    batchId: string;
+    newExpiryDate: string;
+    reason: string;
+  },
+): Promise<{ ok: true; state: ErpState; record: ExpiryDateChangeRecord } | { ok: false; error: string }> {
+  const newDate = input.newExpiryDate.trim();
+  if (!isValidIsoCalendarDate(newDate)) {
+    return { ok: false, error: 'تاريخ الصلاحية غير صالح. يرجى استخدام تنسيق YYYY-MM-DD صحيح.' };
+  }
+  const batch = state.batches.find(
+    (b) => b.id === input.batchId && b.orgId === input.orgId && b.branchId === input.branchId,
+  );
+  if (!batch) {
+    return { ok: false, error: 'التشغيلة المحددة غير موجودة في هذا الفرع.' };
+  }
+  if (batch.expiryDate === newDate) {
+    return { ok: false, error: 'تاريخ الصلاحية الجديد مطابق للتاريخ الحالي.' };
+  }
+  const product = state.products.find((p) => p.id === batch.productId && p.orgId === input.orgId);
+  const productName = product ? `${product.tradeNameAr} (${product.tradeNameEn})` : batch.productId;
+  const changedAt = new Date().toISOString();
+  const reason = input.reason.trim() || 'Correction of batch expiry date';
+
+  const record: ExpiryDateChangeRecord = {
+    id: makeId('expchg'),
+    orgId: input.orgId,
+    branchId: input.branchId,
+    batchId: batch.id,
+    productId: batch.productId,
+    productName,
+    lotNumber: batch.lotNumber,
+    previousExpiryDate: batch.expiryDate,
+    newExpiryDate: newDate,
+    reason,
+    changedBy: input.actor,
+    changedAt,
+  };
+
+  const updatedBatches = state.batches.map((b) =>
+    b.id === batch.id
+      ? {
+          ...b,
+          // Strictly modify only expiryDate and its history — preserve qty, unitCostMinor, and unrelated batches.
+          expiryDate: newDate,
+          expiryHistory: [record, ...(b.expiryHistory ?? [])],
+        }
+      : b,
+  );
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'BATCH_EXPIRY_UPDATED',
+    resourceType: 'inventory_batch',
+    resourceId: batch.id,
+    summary: `${product?.tradeNameEn ?? batch.productId} [${batch.lotNumber}]: ${batch.expiryDate} → ${newDate} (${reason})`,
+    eventType: 'batch.expiry_updated',
+  });
+
+  return {
+    ok: true,
+    record,
+    state: {
+      ...state,
+      batches: updatedBatches,
+      expiryEditHistory: [record, ...(state.expiryEditHistory ?? [])],
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+// =============================================================================
+// Supplier Management (Edit, Safe Delete / Deactivate, Reactivate)
+// =============================================================================
+
+export function hasSupplierTransactions(state: ErpState, orgId: string, supplierId: string): boolean {
+  const supplier = state.suppliers.find((s) => s.id === supplierId && s.orgId === orgId);
+  if (!supplier) return false;
+  if (supplier.balanceMinor !== 0) return true;
+  if (state.purchases.some((p) => p.orgId === orgId && p.supplierId === supplierId)) return true;
+  if ((state.purchaseReturns ?? []).some((r) => r.orgId === orgId && r.supplierId === supplierId)) return true;
+  if (
+    (state.vouchers ?? []).some(
+      (v) => v.orgId === orgId && v.type === 'supplier_payment' && v.counterpartyName === supplier.name,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export async function updateSupplierDetails(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    supplierId: string;
+    name: string;
+    phone: string;
+    creditDays: number;
+    contactPerson?: string;
+    address?: string;
+    email?: string;
+    taxNo?: string;
+    notes?: string;
+    isActive?: boolean;
+  },
+): Promise<{ ok: true; state: ErpState; supplier: Supplier } | { ok: false; error: string }> {
+  const name = input.name.trim();
+  if (!name) return { ok: false, error: 'اسم المورد مطلوب.' };
+  const target = state.suppliers.find((s) => s.id === input.supplierId && s.orgId === input.orgId);
+  if (!target) return { ok: false, error: 'المورد غير موجود.' };
+  const email = input.email?.trim() ?? '';
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return { ok: false, error: 'صيغة البريد الإلكتروني غير صالحة.' };
+  }
+  const creditDays = Number.isFinite(input.creditDays) && input.creditDays >= 0 ? Math.round(input.creditDays) : target.creditDays;
+
+  const updated: Supplier = {
+    ...target,
+    name,
+    phone: input.phone.trim(),
+    creditDays,
+    contactPerson: input.contactPerson?.trim() || undefined,
+    address: input.address?.trim() || undefined,
+    email: email || undefined,
+    taxNo: input.taxNo?.trim() || undefined,
+    notes: input.notes?.trim() || undefined,
+    isActive: typeof input.isActive === 'boolean' ? input.isActive : (target.isActive ?? true),
+    // Never mutate historical balanceMinor or invoices when updating contact details.
+    balanceMinor: target.balanceMinor,
+  };
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'SUPPLIER_UPDATED',
+    resourceType: 'supplier',
+    resourceId: target.id,
+    summary: `Updated supplier profile: ${target.name} → ${updated.name}`,
+    eventType: 'supplier.updated',
+  });
+
+  return {
+    ok: true,
+    supplier: updated,
+    state: {
+      ...state,
+      suppliers: state.suppliers.map((s) => (s.id === target.id ? updated : s)),
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function deleteOrDeactivateSupplier(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    supplierId: string;
+    mode: 'delete' | 'deactivate' | 'reactivate';
+  },
+): Promise<{ ok: true; state: ErpState; outcome: 'deleted' | 'deactivated' | 'reactivated' } | { ok: false; error: string; hasHistory?: boolean }> {
+  const target = state.suppliers.find((s) => s.id === input.supplierId && s.orgId === input.orgId);
+  if (!target) return { ok: false, error: 'المورد غير موجود.' };
+
+  if (input.mode === 'reactivate') {
+    const updated: Supplier = { ...target, isActive: true };
+    const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+      orgId: input.orgId,
+      branchId: input.branchId,
+      actor: input.actor,
+      action: 'SUPPLIER_UPDATED',
+      resourceType: 'supplier',
+      resourceId: target.id,
+      summary: `Reactivated supplier: ${target.name}`,
+      eventType: 'supplier.updated',
+    });
+    return {
+      ok: true,
+      outcome: 'reactivated',
+      state: {
+        ...state,
+        suppliers: state.suppliers.map((s) => (s.id === target.id ? updated : s)),
+        auditLogs: [audit, ...state.auditLogs],
+        outbox: [outboxEvent, ...state.outbox],
+      },
+    };
+  }
+
+  const linked = hasSupplierTransactions(state, input.orgId, input.supplierId);
+  if (input.mode === 'delete' && linked) {
+    return {
+      ok: false,
+      hasHistory: true,
+      error: 'لا يمكن حذف هذا المورد نهائياً لأنه مرتبط بفواتير مشتريات أو دفعات أو رصيد مالي. يمكنك إيقافه / أرشفته مع حفظ السجلات التاريخية.',
+    };
+  }
+
+  if (input.mode === 'deactivate') {
+    const updated: Supplier = { ...target, isActive: false };
+    const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+      orgId: input.orgId,
+      branchId: input.branchId,
+      actor: input.actor,
+      action: 'SUPPLIER_DEACTIVATED',
+      resourceType: 'supplier',
+      resourceId: target.id,
+      summary: `Archived/deactivated supplier: ${target.name}`,
+      eventType: 'supplier.deactivated',
+    });
+    return {
+      ok: true,
+      outcome: 'deactivated',
+      state: {
+        ...state,
+        suppliers: state.suppliers.map((s) => (s.id === target.id ? updated : s)),
+        auditLogs: [audit, ...state.auditLogs],
+        outbox: [outboxEvent, ...state.outbox],
+      },
+    };
+  }
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'SUPPLIER_DELETED',
+    resourceType: 'supplier',
+    resourceId: target.id,
+    summary: `Deleted unlinked supplier: ${target.name}`,
+    eventType: 'supplier.deleted',
+  });
+  return {
+    ok: true,
+    outcome: 'deleted',
+    state: {
+      ...state,
+      suppliers: state.suppliers.filter((s) => s.id !== target.id),
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+// =============================================================================
+// Cash Vaults (Primary Main Cash Vault + Additional Vaults)
+// =============================================================================
+
+export function isPrimaryCashVault(state: ErpState, cashbox: Cashbox): boolean {
+  if (cashbox.isPrimary === true) return true;
+  const orgBoxes = state.cashboxes.filter((c) => c.orgId === cashbox.orgId);
+  if (orgBoxes.some((c) => c.isPrimary === true)) return false;
+  return orgBoxes[0]?.id === cashbox.id;
+}
+
+export function resolveCashVaultDisplayName(
+  state: ErpState,
+  cashbox: Cashbox,
+  language: Language,
+): string {
+  const isAr = language === 'ar';
+  const raw = isAr ? cashbox.nameAr : cashbox.nameEn;
+  const legacyPrimary = new Set([
+    'صندوق الكاشير الرئيسي (1)',
+    'صندوق بورتسودان الرئيسي',
+    'main pos drawer #1',
+    'port sudan main cashbox',
+    'main cashier drawer (1)',
+    'port sudan main drawer',
+  ]);
+  if (isPrimaryCashVault(state, cashbox) && legacyPrimary.has(raw.trim().toLowerCase())) {
+    return isAr ? 'الخزنة الرئيسية' : 'Main Cash Vault';
+  }
+  return raw;
+}
+
+export function hasCashVaultTransactions(state: ErpState, cashboxId: string): boolean {
+  const cb = state.cashboxes.find((c) => c.id === cashboxId);
+  if (!cb) return false;
+  if ((state.shiftHistory ?? []).some((h) => h.cashboxId === cashboxId)) return true;
+  if (state.purchases.some((p) => p.cashboxId === cashboxId)) return true;
+  if (
+    state.journals.some(
+      (j) => j.orgId === cb.orgId && j.lines.some((l) => l.accountId === cb.glAccountId),
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export async function addCashVault(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    nameAr: string;
+    nameEn?: string;
+    description?: string;
+    glAccountId?: string;
+    openingBalanceMinor?: number;
+  },
+): Promise<{ ok: true; state: ErpState; vault: Cashbox } | { ok: false; error: string }> {
+  const nameAr = input.nameAr.trim();
+  const nameEn = (input.nameEn?.trim() || nameAr).trim();
+  if (!nameAr) return { ok: false, error: 'اسم الخزنة مطلوب.' };
+
+  const duplicate = state.cashboxes.some(
+    (c) => c.orgId === input.orgId && c.nameAr.trim().toLowerCase() === nameAr.toLowerCase(),
+  );
+  if (duplicate) return { ok: false, error: 'توجد خزنة بنفس الاسم مسجلة مسبقاً.' };
+
+  const openingMinor = Math.round(input.openingBalanceMinor ?? 0);
+  if (!Number.isFinite(openingMinor) || openingMinor < 0) {
+    return { ok: false, error: 'الرصيد الافتتاحي يجب أن يكون صفراً أو أكبر.' };
+  }
+
+  let glAccountId = input.glAccountId?.trim() || '';
+  let nextAccounts = state.accounts;
+
+  if (!glAccountId) {
+    // Allocate a clean asset account code under 1011, 1012, ... so each vault maintains an independent balance.
+    const existingCodes = new Set(state.accounts.filter((a) => a.orgId === input.orgId).map((a) => a.code));
+    let seq = 1011;
+    while (existingCodes.has(String(seq))) seq += 1;
+    const newCode = String(seq);
+    glAccountId = makeId(`acc-${newCode}`);
+    nextAccounts = [
+      ...state.accounts,
+      {
+        id: glAccountId,
+        orgId: input.orgId,
+        code: newCode,
+        nameAr: `خزنة نقدية — ${nameAr}`,
+        nameEn: `Cash Vault — ${nameEn}`,
+        type: 'asset',
+      },
+    ];
+  } else {
+    const exists = state.accounts.some((a) => a.id === glAccountId && a.orgId === input.orgId);
+    if (!exists) return { ok: false, error: 'الحساب المحاسبي المختار غير موجود.' };
+  }
+
+  const createdAt = new Date().toISOString();
+  const vault: Cashbox = {
+    id: makeId('cb'),
+    orgId: input.orgId,
+    branchId: input.branchId,
+    nameAr,
+    nameEn,
+    glAccountId,
+    description: input.description?.trim() || undefined,
+    isPrimary: false,
+    isActive: true,
+    isShiftOpen: false,
+    shiftOpenedAt: null,
+    createdAt,
+    createdBy: input.actor,
+  };
+
+  let nextJournals = state.journals;
+  let nextJournalSeq = state.journalSeq;
+  if (openingMinor > 0) {
+    const equityAccId = findAccountByCode(state, input.orgId, '3010');
+    const je: JournalEntry = {
+      id: makeId('je'),
+      orgId: input.orgId,
+      branchId: input.branchId,
+      entryNo: `JE-2026-${String(state.journalSeq).padStart(4, '0')}`,
+      date: createdAt.slice(0, 10),
+      description: `Opening balance — Cash Vault: ${nameEn}`,
+      sourceType: 'opening',
+      sourceId: vault.id,
+      status: 'posted',
+      lines: [
+        { accountId: glAccountId, debitMinor: openingMinor, creditMinor: 0 },
+        { accountId: equityAccId, debitMinor: 0, creditMinor: openingMinor },
+      ],
+      createdBy: input.actor,
+      createdAt,
+    };
+    nextJournals = [je, ...state.journals];
+    nextJournalSeq += 1;
+  }
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'CASH_VAULT_CREATED',
+    resourceType: 'cashbox',
+    resourceId: vault.id,
+    summary: `Created cash vault "${nameAr}" (opening: ${(openingMinor / 100).toFixed(2)} SDG)`,
+    eventType: 'cash_vault.created',
+  });
+
+  return {
+    ok: true,
+    vault,
+    state: {
+      ...state,
+      accounts: nextAccounts,
+      cashboxes: [...state.cashboxes, vault],
+      journals: nextJournals,
+      journalSeq: nextJournalSeq,
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function updateCashVault(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    vaultId: string;
+    nameAr: string;
+    nameEn?: string;
+    description?: string;
+    isActive?: boolean;
+  },
+): Promise<{ ok: true; state: ErpState; vault: Cashbox } | { ok: false; error: string }> {
+  const target = state.cashboxes.find((c) => c.id === input.vaultId && c.orgId === input.orgId);
+  if (!target) return { ok: false, error: 'الخزنة غير موجودة.' };
+  const nameAr = input.nameAr.trim();
+  if (!nameAr) return { ok: false, error: 'اسم الخزنة مطلوب.' };
+  const nextActive = typeof input.isActive === 'boolean' ? input.isActive : (target.isActive ?? true);
+  if (!nextActive && isPrimaryCashVault(state, target)) {
+    return { ok: false, error: 'لا يمكن إيقاف الخزنة الرئيسية.' };
+  }
+  const updated: Cashbox = {
+    ...target,
+    nameAr,
+    nameEn: input.nameEn?.trim() || target.nameEn,
+    description: input.description?.trim() || undefined,
+    isActive: nextActive,
+  };
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'CASH_VAULT_UPDATED',
+    resourceType: 'cashbox',
+    resourceId: target.id,
+    summary: `Updated cash vault "${target.nameAr}" → "${updated.nameAr}"`,
+    eventType: 'cash_vault.updated',
+  });
+  return {
+    ok: true,
+    vault: updated,
+    state: {
+      ...state,
+      cashboxes: state.cashboxes.map((c) => (c.id === target.id ? updated : c)),
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function deleteOrDeactivateCashVault(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    vaultId: string;
+    mode: 'delete' | 'deactivate' | 'reactivate';
+  },
+): Promise<{ ok: true; state: ErpState; outcome: 'deleted' | 'deactivated' | 'reactivated' } | { ok: false; error: string; hasHistory?: boolean }> {
+  const target = state.cashboxes.find((c) => c.id === input.vaultId && c.orgId === input.orgId);
+  if (!target) return { ok: false, error: 'الخزنة غير موجودة.' };
+
+  if (input.mode === 'reactivate') {
+    const updated: Cashbox = { ...target, isActive: true };
+    const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+      orgId: input.orgId,
+      branchId: input.branchId,
+      actor: input.actor,
+      action: 'CASH_VAULT_UPDATED',
+      resourceType: 'cashbox',
+      resourceId: target.id,
+      summary: `Reactivated cash vault: ${target.nameAr}`,
+      eventType: 'cash_vault.updated',
+    });
+    return {
+      ok: true,
+      outcome: 'reactivated',
+      state: {
+        ...state,
+        cashboxes: state.cashboxes.map((c) => (c.id === target.id ? updated : c)),
+        auditLogs: [audit, ...state.auditLogs],
+        outbox: [outboxEvent, ...state.outbox],
+      },
+    };
+  }
+
+  if (isPrimaryCashVault(state, target)) {
+    return { ok: false, hasHistory: true, error: 'لا يمكن حذف أو إيقاف الخزنة الرئيسية.' };
+  }
+
+  const linked = hasCashVaultTransactions(state, target.id);
+  if (input.mode === 'delete' && linked) {
+    return {
+      ok: false,
+      hasHistory: true,
+      error: 'لا يمكن حذف هذه الخزنة لأنها تحتوي على حركات مالية مسجلة. يمكنك إيقافها / أرشفتها مع الاحتفاظ بجميع السجلات.',
+    };
+  }
+
+  if (input.mode === 'deactivate') {
+    const updated: Cashbox = { ...target, isActive: false, isShiftOpen: false };
+    const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+      orgId: input.orgId,
+      branchId: input.branchId,
+      actor: input.actor,
+      action: 'CASH_VAULT_DEACTIVATED',
+      resourceType: 'cashbox',
+      resourceId: target.id,
+      summary: `Archived/deactivated cash vault: ${target.nameAr}`,
+      eventType: 'cash_vault.deactivated',
+    });
+    return {
+      ok: true,
+      outcome: 'deactivated',
+      state: {
+        ...state,
+        cashboxes: state.cashboxes.map((c) => (c.id === target.id ? updated : c)),
+        auditLogs: [audit, ...state.auditLogs],
+        outbox: [outboxEvent, ...state.outbox],
+      },
+    };
+  }
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'CASH_VAULT_DELETED',
+    resourceType: 'cashbox',
+    resourceId: target.id,
+    summary: `Deleted unlinked cash vault: ${target.nameAr}`,
+    eventType: 'cash_vault.deleted',
+  });
+  return {
+    ok: true,
+    outcome: 'deleted',
+    state: {
+      ...state,
+      cashboxes: state.cashboxes.filter((c) => c.id !== target.id),
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+// =============================================================================
+// Redesigned Multi-Item Stock Entry (Atomic Batches + Balanced Double-Entry GL)
+// =============================================================================
+
+export interface PurchaseBatchLineInput {
+  productId: string;
+  lotNumber: string;
+  expiryDate: string; // YYYY-MM-DD
+  qty: number;
+  unitCostMinor: number;
+  sellingPriceMinor?: number;
+  discountMinor?: number;
+}
+
+export interface PurchaseBatchEntryInput {
+  orgId: string;
+  branchId: string;
+  actor: string;
+  supplierId: string;
+  supplierInvoiceNo?: string;
+  purchaseDate?: string;
+  referenceNo?: string;
+  paymentMethod: 'cash' | 'bank' | 'credit';
+  paidAmountMinor?: number;
+  bankId?: string | null;
+  cashboxId?: string | null;
+  additionalCostsMinor?: number;
+  notes?: string;
+  idempotencyKey?: string;
+  lines: PurchaseBatchLineInput[];
+}
+
+export async function postPurchaseBatchEntry(
+  state: ErpState,
+  input: PurchaseBatchEntryInput,
+): Promise<{ ok: true; state: ErpState; invoiceNo: string; invoices: PurchaseInvoice[]; totalMinor: number; remainingMinor: number } | { ok: false; error: string }> {
+  if (!input.lines || input.lines.length === 0) {
+    return { ok: false, error: 'يرجى إضافة دواء واحد على الأقل قبل حفظ الإدخال.' };
+  }
+  const supplier = state.suppliers.find((s) => s.id === input.supplierId && s.orgId === input.orgId);
+  if (!supplier) {
+    return { ok: false, error: 'يرجى اختيار مورد صالح.' };
+  }
+  if (input.idempotencyKey && state.purchases.some((p) => p.idempotencyKey === input.idempotencyKey)) {
+    return { ok: false, error: 'تم تسجيل هذه العملية مسبقاً (تم منع الإرسال المكرر).' };
+  }
+
+  let subtotalMinor = 0;
+  let totalDiscountMinor = 0;
+  for (const line of input.lines) {
+    const prod = state.products.find((p) => p.id === line.productId && p.orgId === input.orgId);
+    if (!prod) return { ok: false, error: 'أحد الأدوية المضافة غير موجود في الكتالوج.' };
+    if (!Number.isFinite(line.qty) || Math.round(line.qty) <= 0) {
+      return { ok: false, error: `الكمية غير صالحة للدواء: ${prod.tradeNameAr}` };
+    }
+    if (!Number.isFinite(line.unitCostMinor) || Math.round(line.unitCostMinor) <= 0) {
+      return { ok: false, error: `سعر الشراء غير صالح للدواء: ${prod.tradeNameAr}` };
+    }
+    if (!isValidIsoCalendarDate(line.expiryDate)) {
+      return { ok: false, error: `تاريخ الصلاحية غير صالح للدواء: ${prod.tradeNameAr}` };
+    }
+    const qty = Math.round(line.qty);
+    const cost = Math.round(line.unitCostMinor);
+    const disc = Math.max(0, Math.round(line.discountMinor ?? 0));
+    const gross = qty * cost;
+    if (disc > gross) {
+      return { ok: false, error: `الخصم أكبر من قيمة السطر للدواء: ${prod.tradeNameAr}` };
+    }
+    subtotalMinor += gross;
+    totalDiscountMinor += disc;
+  }
+
+  const additionalCostsMinor = Math.max(0, Math.round(input.additionalCostsMinor ?? 0));
+  const finalTotalMinor = subtotalMinor - totalDiscountMinor + additionalCostsMinor;
+  if (finalTotalMinor <= 0) {
+    return { ok: false, error: 'الإجمالي النهائي للفاتورة يجب أن يكون أكبر من صفر.' };
+  }
+
+  const requestedPaid =
+    typeof input.paidAmountMinor === 'number' && Number.isFinite(input.paidAmountMinor)
+      ? Math.max(0, Math.round(input.paidAmountMinor))
+      : input.paymentMethod === 'credit'
+        ? 0
+        : finalTotalMinor;
+  if (requestedPaid > finalTotalMinor) {
+    return { ok: false, error: 'المبلغ المدفوع لا يمكن أن يتجاوز الإجمالي النهائي.' };
+  }
+  const remainingMinor = finalTotalMinor - requestedPaid;
+
+  let paymentGlId = findAccountByCode(state, input.orgId, '1010');
+  if (requestedPaid > 0) {
+    if (input.paymentMethod === 'bank') {
+      const bank = state.banks.find(
+        (b) => b.id === input.bankId && b.orgId === input.orgId && b.isActive !== false,
+      );
+      if (!bank) {
+        return { ok: false, error: 'يرجى اختيار بنك نشط لسداد الدفعة عبر "بنك".' };
+      }
+      paymentGlId = bank.glAccountId;
+    } else if (input.cashboxId) {
+      const vault = state.cashboxes.find(
+        (c) => c.id === input.cashboxId && c.orgId === input.orgId && c.isActive !== false,
+      );
+      if (vault) paymentGlId = vault.glAccountId;
+    }
+  }
+
+  const createdAt = new Date().toISOString();
+  const invoiceNo = `PUR-2026-${String(state.purchaseSeq).padStart(4, '0')}`;
+  const purchaseGroupId = makeId('pgrp');
+  const jeId = makeId('je');
+  const entryNo = `JE-2026-${String(state.journalSeq).padStart(4, '0')}`;
+  const purchaseDate = input.purchaseDate && isValidIsoCalendarDate(input.purchaseDate)
+    ? input.purchaseDate
+    : createdAt.slice(0, 10);
+
+  const inventoryGlId = findAccountByCode(state, input.orgId, '1200');
+  const apGlId = findAccountByCode(state, input.orgId, '2010');
+
+  const journalLines: JournalEntry['lines'] = [
+    { accountId: inventoryGlId, debitMinor: finalTotalMinor, creditMinor: 0 },
+  ];
+  if (requestedPaid > 0) {
+    journalLines.push({ accountId: paymentGlId, debitMinor: 0, creditMinor: requestedPaid });
+  }
+  if (remainingMinor > 0) {
+    journalLines.push({ accountId: apGlId, debitMinor: 0, creditMinor: remainingMinor });
+  }
+
+  const je: JournalEntry = {
+    id: jeId,
+    orgId: input.orgId,
+    branchId: input.branchId,
+    entryNo,
+    date: purchaseDate,
+    description: `Stock Entry ${invoiceNo} — ${supplier.name} (${input.lines.length} items)`,
+    sourceType: 'purchase',
+    sourceId: invoiceNo,
+    status: 'posted',
+    lines: journalLines,
+    createdBy: input.actor,
+    createdAt,
+  };
+
+  const newBatches: InventoryBatch[] = [];
+  const newMovements: StockMovement[] = [];
+  const newInvoices: PurchaseInvoice[] = [];
+  const updatedProductPrices = new Map<string, number>();
+
+  for (let i = 0; i < input.lines.length; i += 1) {
+    const line = input.lines[i];
+    const qty = Math.round(line.qty);
+    const cost = Math.round(line.unitCostMinor);
+    const disc = Math.max(0, Math.round(line.discountMinor ?? 0));
+    const lineNet = qty * cost - disc;
+    const lotNumber = line.lotNumber.trim() || `LOT-${Date.now().toString().slice(-4)}-${i + 1}`;
+    const batchId = makeId('bat');
+
+    // Never merge distinct batches into one record — always create a dedicated InventoryBatch entry.
+    newBatches.push({
+      id: batchId,
+      orgId: input.orgId,
+      branchId: input.branchId,
+      productId: line.productId,
+      warehouse: 'Main Store',
+      lotNumber,
+      expiryDate: line.expiryDate,
+      qty,
+      unitCostMinor: cost,
+    });
+
+    newMovements.push({
+      id: makeId('mov'),
+      orgId: input.orgId,
+      branchId: input.branchId,
+      batchId,
+      productId: line.productId,
+      type: 'purchase',
+      qtyDelta: qty,
+      refDoc: invoiceNo,
+      note: input.notes?.trim() || `Stock entry ${invoiceNo}`,
+      createdBy: input.actor,
+      createdAt,
+    });
+
+    if (typeof line.sellingPriceMinor === 'number' && line.sellingPriceMinor > 0) {
+      updatedProductPrices.set(line.productId, Math.round(line.sellingPriceMinor));
+    }
+
+    newInvoices.push({
+      id: makeId('pur'),
+      orgId: input.orgId,
+      branchId: input.branchId,
+      invoiceNo: input.lines.length === 1 ? invoiceNo : `${invoiceNo}-${i + 1}`,
+      purchaseGroupId,
+      batchId,
+      supplierId: supplier.id,
+      productId: line.productId,
+      lotNumber,
+      expiryDate: line.expiryDate,
+      qty,
+      unitCostMinor: cost,
+      totalMinor: lineNet,
+      discountMinor: disc,
+      additionalCostsMinor: i === 0 ? additionalCostsMinor : 0,
+      paidAmountMinor: i === 0 ? requestedPaid : 0,
+      remainingBalanceMinor: i === 0 ? remainingMinor : 0,
+      sellingPriceMinor: line.sellingPriceMinor ? Math.round(line.sellingPriceMinor) : undefined,
+      supplierInvoiceNo: input.supplierInvoiceNo?.trim() || undefined,
+      purchaseDate,
+      referenceNo: input.referenceNo?.trim() || undefined,
+      paymentMethod: input.paymentMethod,
+      bankId: input.paymentMethod === 'bank' ? (input.bankId ?? null) : null,
+      cashboxId: input.paymentMethod === 'cash' ? (input.cashboxId ?? null) : null,
+      notes: input.notes?.trim() || undefined,
+      idempotencyKey: i === 0 ? input.idempotencyKey : undefined,
+      journalEntryId: jeId,
+      createdAt,
+    });
+  }
+
+  const nextProducts =
+    updatedProductPrices.size > 0
+      ? state.products.map((p) => {
+          const newSell = updatedProductPrices.get(p.id);
+          return typeof newSell === 'number' && newSell > 0 && newSell !== p.salePriceMinor
+            ? { ...p, salePriceMinor: newSell, version: p.version + 1 }
+            : p;
+        })
+      : state.products;
+
+  const nextSuppliers =
+    remainingMinor > 0
+      ? state.suppliers.map((s) =>
+          s.id === supplier.id ? { ...s, balanceMinor: s.balanceMinor + remainingMinor } : s,
+        )
+      : state.suppliers;
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'PURCHASE_BATCH_POSTED',
+    resourceType: 'purchase_invoice',
+    resourceId: invoiceNo,
+    summary: `Stock entry ${invoiceNo} from ${supplier.name}: ${input.lines.length} line(s), total ${(finalTotalMinor / 100).toFixed(2)} SDG, paid ${(requestedPaid / 100).toFixed(2)} SDG`,
+    eventType: 'purchase.posted',
+  });
+
+  return {
+    ok: true,
+    invoiceNo,
+    invoices: newInvoices,
+    totalMinor: finalTotalMinor,
+    remainingMinor,
+    state: {
+      ...state,
+      products: nextProducts,
+      batches: [...newBatches, ...state.batches],
+      movements: [...newMovements, ...state.movements],
+      purchases: [...newInvoices, ...state.purchases],
+      suppliers: nextSuppliers,
+      journals: [je, ...state.journals],
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+      purchaseSeq: state.purchaseSeq + 1,
+      journalSeq: state.journalSeq + 1,
+    },
+  };
+}
+
 

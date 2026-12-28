@@ -120,6 +120,7 @@ export type PermissionId =
   | 'inventory.adjust'
   | 'inventory.transfer'
   | 'inventory.view_valuation'
+  | 'inventory.edit_expiry'
   | 'purchases.view'
   | 'purchases.create'
   | 'purchases.approve'
@@ -137,6 +138,7 @@ export type PermissionId =
   | 'suppliers.view'
   | 'suppliers.create'
   | 'suppliers.edit'
+  | 'suppliers.delete'
   | 'prescriptions.view'
   | 'prescriptions.dispense'
   | 'accounting.view'
@@ -146,6 +148,7 @@ export type PermissionId =
   | 'cashboxes.view'
   | 'cashboxes.transact'
   | 'cashboxes.settle'
+  | 'cashboxes.manage'
   | 'banks.view'
   | 'banks.transact'
   | 'banks.settle'
@@ -225,11 +228,32 @@ export interface Product {
     multiplier: number;
     salePriceMinor: number;
   }[];
+  /** Optional dosage strength or concentration (e.g. 500mg). */
+  dosageStrength?: string;
+  /** Optional dosage form (e.g. Tablet, Syrup, Injection). */
+  dosageForm?: string;
+  /** Optional package size description (e.g. 20 Tablets / Box). */
+  packageSize?: string;
   salePriceMinor: number;
   costPriceMinor: number;
   reorderLevel: number;
   requiresRx: boolean;
   version: number;
+}
+
+export interface ExpiryDateChangeRecord {
+  id: string;
+  orgId: string;
+  branchId: string;
+  batchId: string;
+  productId: string;
+  productName: string;
+  lotNumber: string;
+  previousExpiryDate: string;
+  newExpiryDate: string;
+  reason: string;
+  changedBy: string;
+  changedAt: string;
 }
 
 export interface InventoryBatch {
@@ -242,6 +266,8 @@ export interface InventoryBatch {
   expiryDate: string; // YYYY-MM-DD
   qty: number;
   unitCostMinor: number;
+  /** Optional immutable history of expiry date corrections for this batch. */
+  expiryHistory?: ExpiryDateChangeRecord[];
 }
 
 export interface StockMovement {
@@ -265,6 +291,13 @@ export interface Supplier {
   phone: string;
   creditDays: number;
   balanceMinor: number;
+  contactPerson?: string;
+  address?: string;
+  email?: string;
+  taxNo?: string;
+  notes?: string;
+  /** Defaults to true when omitted for backward compatibility. */
+  isActive?: boolean;
 }
 
 export interface Customer {
@@ -303,9 +336,24 @@ export interface PurchaseInvoice {
   qty: number;
   unitCostMinor: number;
   totalMinor: number;
-  paymentMethod: 'cash' | 'credit';
+  paymentMethod: 'cash' | 'bank' | 'credit';
   journalEntryId: string;
   createdAt: string;
+  /** Optional metadata added by the redesigned multi-item stock-entry workflow. */
+  purchaseGroupId?: string;
+  batchId?: string;
+  supplierInvoiceNo?: string;
+  purchaseDate?: string;
+  referenceNo?: string;
+  discountMinor?: number;
+  additionalCostsMinor?: number;
+  paidAmountMinor?: number;
+  remainingBalanceMinor?: number;
+  sellingPriceMinor?: number;
+  bankId?: string | null;
+  cashboxId?: string | null;
+  notes?: string;
+  idempotencyKey?: string;
 }
 
 export interface SaleInvoiceLine {
@@ -581,6 +629,13 @@ export interface Cashbox {
   glAccountId: string;
   isShiftOpen: boolean;
   shiftOpenedAt: string | null;
+  /** Marks the primary Main Cash Vault ("الخزنة الرئيسية") for this org/branch. */
+  isPrimary?: boolean;
+  description?: string;
+  /** Defaults to true when omitted for backward compatibility. */
+  isActive?: boolean;
+  createdAt?: string;
+  createdBy?: string;
 }
 
 export interface BankAccount {
@@ -729,6 +784,7 @@ export interface ErpState {
   medicalClaims?: MedicalClaim[];
   medicalClaimSubmissions?: MedicalClaimSubmission[];
   medicalClaimPayments?: MedicalClaimPayment[];
+  expiryEditHistory?: ExpiryDateChangeRecord[];
   lastSyncAt: string | null;
   receiptSeq: number;
   journalSeq: number;

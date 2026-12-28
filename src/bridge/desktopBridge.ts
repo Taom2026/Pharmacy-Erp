@@ -2,6 +2,13 @@
 // Uses real Tauri v2 Rust commands when executing inside the native Windows shell,
 // and cleanly reports browser preview mode when running inside a web container.
 
+import {
+  DeviceRequestDto,
+  LicenseStatusDto,
+  OnlineRevocationCheckResultDto,
+  RevocationImportResultDto,
+} from '../types/licensing';
+
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: {
@@ -105,6 +112,34 @@ export async function nativeCheckAppUpdate() {
 
 export async function nativeInstallAppUpdate() {
   return invokeDesktop<boolean>('update_install_verified');
+}
+
+export async function nativeLicenseGetStatus() {
+  return invokeDesktop<LicenseStatusDto>('license_get_status');
+}
+
+export async function nativeLicenseGetDeviceRequest() {
+  return invokeDesktop<DeviceRequestDto>('license_get_device_request');
+}
+
+export async function nativeLicenseActivateKey(
+  licenseKey: string,
+  activationPassword?: string,
+) {
+  return invokeDesktop<LicenseStatusDto>('license_activate_key', {
+    licenseKey,
+    activationPassword: activationPassword?.trim() ? activationPassword.trim() : null,
+  });
+}
+
+export async function nativeLicenseImportRevocationList(revocationToken: string) {
+  return invokeDesktop<RevocationImportResultDto>('license_import_revocation_list', {
+    revocationToken,
+  });
+}
+
+export async function nativeLicenseCheckOnlineRevocation() {
+  return invokeDesktop<OnlineRevocationCheckResultDto>('license_check_online_revocation');
 }
 
 // Fast deterministic SHA-256-like fallback digest when crypto.subtle is unavailable;

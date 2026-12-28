@@ -1,4 +1,5 @@
 import { isNativeTauriRuntime } from '../bridge/desktopBridge';
+import { APP_VERSION } from '../store/updaterStore';
 import { Language } from '../types/erp';
 
 interface DesktopStatusBarProps {
@@ -47,7 +48,7 @@ export function DesktopStatusBar({
           {lastSyncAt ? lastSyncAt.slice(11, 19) : isAr ? 'لم تتم' : 'Never'}
         </span>
         <span className="text-[var(--text-muted)]" aria-hidden="true">·</span>
-        <span>v0.4.5</span>
+        <span>v{APP_VERSION}</span>
       </div>
     </footer>
   );

@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   isNativeTauriRuntime,
+  nativeLicenseGetStatus,
   nativeWindowClose,
   nativeWindowMinimize,
   nativeWindowToggleMaximize,
 } from './bridge/desktopBridge';
+import { ActivationScreen } from './components/ActivationScreen';
 import { BrandingCustomizerModal } from './components/BrandingCustomizerModal';
 import { CommandPalette } from './components/CommandPalette';
 import { DesktopHeader, HeaderAlertItem } from './components/DesktopHeader';
@@ -17,6 +19,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { PharmacyEmblem, TitleBar } from './components/TitleBar';
 import {
   DashboardView,
+  InventoryTabId,
   InventoryView,
   PosSalesView,
   ProductsView,
@@ -36,6 +39,7 @@ import {
 import { MedicalClaimsView } from './components/erp/MedicalClaimsView';
 import {
   ReportsView,
+  SettingsSectionId,
   SettingsView,
 } from './components/erp/SystemOpsViews';
 import { ArchitectureView, DatabaseView, InspectionView } from './components/views/CoreSpecViews';
@@ -74,6 +78,7 @@ import {
   saveUpdaterConfig,
 } from './store/updaterStore';
 import { ErpModuleId, ErpState, Language, RoleId, Theme } from './types/erp';
+import { LicenseStatusDto } from './types/licensing';
 
 const PREFS_KEY = 'pharmacy_erp_prefs_v1';
 
@@ -112,6 +117,8 @@ export default function App() {
   });
 
   const isDesktopRuntime = isNativeTauriRuntime();
+  const [licenseStatus, setLicenseStatus] = useState<LicenseStatusDto | null>(null);
+  const [licenseChecking, setLicenseChecking] = useState<boolean>(isDesktopRuntime);
   const [adminConfigured, setAdminConfigured] = useState<boolean>(() => isAdminInitialized());
   const [erpState, setErpState] = useState<ErpState>(() => loadErpState());
   const [session, setSession] = useState<Session | null>(() => {
@@ -145,6 +152,8 @@ export default function App() {
   const [branding, setBranding] = useState<PharmacyBranding>(() => loadBranding());
   const [showBrandingModal, setShowBrandingModal] = useState(false);
   const [activeModule, setActiveModule] = useState<ErpModuleId>('dashboard');
+  const [activeInventoryTab, setActiveInventoryTab] = useState<InventoryTabId>('overview');
+  const [activeSettingsSection, setActiveSettingsSection] = useState<SettingsSectionId>('general');
   const [showDocsModal, setShowDocsModal] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [docsTab, setDocsTab] = useState<'inspection' | 'architecture' | 'database'>('architecture');
@@ -172,6 +181,45 @@ export default function App() {
     setBranding(next);
     saveBranding(next);
   };
+
+  const refreshLicenseStatus = async () => {
+    if (!isDesktopRuntime) return;
+    setLicenseChecking(true);
+    try {
+      const res = await nativeLicenseGetStatus();
+      if (res.ok) {
+        setLicenseStatus(res.data);
+      } else {
+        setLicenseStatus({
+          valid: false,
+          status: 'keystore_unavailable',
+          messageAr: `تعذّر التحقق من ترخيص الجهاز: ${res.reason}`,
+          messageEn: `Failed to verify device license: ${res.reason}`,
+          deviceRequestCode: null,
+          deviceKeyFingerprint: null,
+          licenseId: null,
+          customerName: null,
+          edition: null,
+          issuedAt: null,
+          expiresAt: null,
+          offlineMode: true,
+          revocationSequence: 0,
+          lastRevocationCheckAt: null,
+          remainingAttempts: 0,
+          lockedUntilEpochSecs: null,
+          requiresActivationPassword: false,
+          platformSupported: true,
+        });
+      }
+    } finally {
+      setLicenseChecking(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isDesktopRuntime) return;
+    void refreshLicenseStatus();
+  }, [isDesktopRuntime]);
 
   useEffect(() => {
     if (!session || !isOnline) return;
@@ -362,6 +410,44 @@ export default function App() {
     );
   }
 
+  // Windows Desktop installation protection: fail closed until live CNG/DPAPI challenge-response passes.
+  if (licenseChecking || !licenseStatus) {
+    return (
+      <div
+        dir={isAr ? 'rtl' : 'ltr'}
+        className="min-h-screen bg-[var(--canvas)] flex items-center justify-center p-6"
+      >
+        <div className="surface-panel rounded-lg px-6 py-5 flex items-center gap-3 border border-[var(--border-hairline)]">
+          <PharmacyEmblem />
+          <div className="space-y-0.5">
+            <div className="text-sm font-bold text-[var(--text-primary)]">
+              {isAr ? 'جاري التحقق من ترخيص الجهاز...' : 'Verifying device license...'}
+            </div>
+            <div className="text-[11px] text-[var(--text-muted)]">
+              {isAr ? 'Windows CNG + DPAPI' : 'Windows CNG + DPAPI'}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!licenseStatus.valid) {
+    return (
+      <ActivationScreen
+        language={language}
+        theme={theme}
+        branding={branding}
+        primaryOrg={erpState.organizations[0]}
+        status={licenseStatus}
+        onRefreshStatus={refreshLicenseStatus}
+        onActivated={(next) => setLicenseStatus(next)}
+        onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
+        onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
+      />
+    );
+  }
+
   // First launch inside the Windows Desktop app auto-provisions the System Administrator with a one-time temp password.
   if (!adminConfigured) {
     const initialOrg = erpState.organizations[0];
@@ -486,7 +572,7 @@ export default function App() {
           severity: left < 0 ? 'danger' : 'warning',
           title: left < 0
             ? (isAr ? `منتهي الصلاحية: ${prod?.tradeNameAr ?? bat.productId}` : `Expired: ${prod?.tradeNameEn ?? bat.productId}`)
-            : (isAr ? `قريب الانتهاء: ${prod?.tradeNameAr ?? bat.productId}` : `Expiring soon: ${prod?.tradeNameEn ?? bat.productId}`),
+            : (isAr ? `تنبيه صلاحية: ${prod?.tradeNameAr ?? bat.productId}` : `Expiry Alert: ${prod?.tradeNameEn ?? bat.productId}`),
           meta: `${bat.lotNumber} · ${bat.expiryDate} (${left}d)`,
           targetModule: 'inventory',
         });
@@ -499,7 +585,7 @@ export default function App() {
       headerAlerts.push({
         id: 'low-stock',
         severity: 'warning',
-        title: isAr ? `${lowStock.length} أصناف وصلت لحد إعادة الطلب` : `${lowStock.length} item(s) at or below reorder level`,
+        title: isAr ? `${lowStock.length} أدوية منخفضة المخزون (وصلت لحد إعادة الطلب)` : `${lowStock.length} low-stock medicine(s) at or below reorder level`,
         meta: lowStock.slice(0, 2).map((p) => p.sku).join(', '),
         targetModule: 'inventory',
       });
@@ -588,7 +674,9 @@ export default function App() {
         <TitleBar
           t={{
             ...t,
-            phaseTag: isAr ? 'الإصدار الاحترافي الآمن · v0.4.5' : 'Hardened Professional Suite · v0.4.5',
+            phaseTag: isAr
+              ? `الإصدار الاحترافي الآمن · v${APP_VERSION}`
+              : `Hardened Professional Suite · v${APP_VERSION}`,
           }}
           branding={branding}
           brandTitle={resolveBrandName(branding, org, language)}
@@ -606,8 +694,12 @@ export default function App() {
             multiBranchEnabled={multiBranchEnabled}
             isSystemAdmin={session.isSystemAdmin}
             activeModule={activeModule}
+            activeInventoryTab={activeInventoryTab}
+            activeSettingsSection={activeSettingsSection}
             pendingSyncCount={pendingSyncCount}
             onSelectModule={setActiveModule}
+            onSelectInventoryTab={setActiveInventoryTab}
+            onSelectSettingsSection={setActiveSettingsSection}
           />
 
           <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
@@ -617,6 +709,7 @@ export default function App() {
               sidebarCollapsed={sidebarCollapsed}
               isOnline={isOnline}
               org={org}
+              branding={branding}
               branches={orgBranches}
               activeBranchId={activeBranch.id}
               multiBranchEnabled={multiBranchEnabled}
@@ -641,15 +734,17 @@ export default function App() {
                 {effectiveModule === 'dashboard' && <DashboardView {...sharedProps} />}
                 {effectiveModule === 'organizations' && multiBranchEnabled && <OrganizationsView {...sharedProps} />}
                 {effectiveModule === 'branches' && multiBranchEnabled && <BranchesView {...sharedProps} />}
-                {effectiveModule === 'products' && <ProductsView {...sharedProps} />}
-                {effectiveModule === 'inventory' && <InventoryView {...sharedProps} />}
-                {effectiveModule === 'purchasing' && <PurchasingView {...sharedProps} />}
+                {effectiveModule === 'products' && <ProductsView {...sharedProps} branding={branding} />}
+                {effectiveModule === 'inventory' && (
+                  <InventoryView {...sharedProps} initialTab={activeInventoryTab} />
+                )}
+                {effectiveModule === 'purchasing' && <PurchasingView {...sharedProps} branding={branding} />}
                 {effectiveModule === 'sales_pos' && (
                   <PosSalesView {...sharedProps} branding={branding} />
                 )}
-                {effectiveModule === 'customers' && <CustomersView {...sharedProps} />}
-                {effectiveModule === 'suppliers' && <SuppliersView {...sharedProps} />}
-                {effectiveModule === 'prescriptions' && <PrescriptionsView {...sharedProps} />}
+                {effectiveModule === 'customers' && <CustomersView {...sharedProps} branding={branding} />}
+                {effectiveModule === 'suppliers' && <SuppliersView {...sharedProps} branding={branding} />}
+                {effectiveModule === 'prescriptions' && <PrescriptionsView {...sharedProps} branding={branding} />}
                 {effectiveModule === 'accounting' && <AccountingView {...sharedProps} />}
                 {effectiveModule === 'cashboxes' && <CashboxesView {...sharedProps} />}
                 {effectiveModule === 'banks' && <BanksView {...sharedProps} />}
@@ -663,11 +758,12 @@ export default function App() {
                     actor={session.username}
                     isSystemAdmin={session.isSystemAdmin}
                     permissions={effectivePermissions}
+                    branding={branding}
                     onUpdateState={handleUpdateState}
                   />
                 )}
                 {effectiveModule === 'reports' && (
-                  <ReportsView state={erpState} language={language} orgId={org.id} />
+                  <ReportsView state={erpState} language={language} orgId={org.id} branding={branding} />
                 )}
                 {effectiveModule === 'settings' && (
                   <SettingsView
@@ -682,6 +778,7 @@ export default function App() {
                     isSystemAdmin={session.isSystemAdmin}
                     permissions={effectivePermissions}
                     branding={branding}
+                    initialSection={activeSettingsSection}
                     onOpenBranding={
                       session.isSystemAdmin || canManageOrgBranding(session.roleId)
                         ? () => setShowBrandingModal(true)
@@ -701,6 +798,7 @@ export default function App() {
                       }
                     }}
                     onUpdateFound={setAvailableUpdateVersion}
+                    onLicenseStatusChanged={(next) => setLicenseStatus(next)}
                     onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
                     onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
                     onToggleOnline={() => setIsOnline((p) => !p)}

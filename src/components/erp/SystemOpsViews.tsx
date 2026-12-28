@@ -1,14 +1,18 @@
-import { useState } from 'react';
-import { Activity, Barcode, Download, FileCheck2, GitBranch, HardDrive, Keyboard, Lock, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload, Users } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Activity, Barcode, Download, FileCheck2, GitBranch, HardDrive, KeyRound, Keyboard, Lock, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload, Users } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
+import { AuditLogPanel } from './AuditLogPanel';
 import { BarcodeScannerSettings } from './BarcodeScannerSettings';
 import { CloudUpdatesCard } from './CloudUpdatesCard';
+import { LicensingSettingsCard } from './LicensingSettingsCard';
 import { MedicalContractsSettingsPanel } from './MedicalContractsSettingsPanel';
 import { PrinterSettings } from './PrinterSettings';
+import { PrintDocumentFooter, PrintDocumentHeader } from './PrintDocumentFrame';
 import { UserManagementPanel } from './UserManagementPanel';
 import { StoredAdminAccount } from '../../store/adminAuthStore';
 import { DEFAULT_BRANDING, PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../../store/brandingStore';
 import { loadHardwareSettings } from '../../store/hardwareStore';
+import { APP_VERSION } from '../../store/updaterStore';
 import { HardwareSettings } from '../../types/hardware';
 import {
   formatMoneyMinor,
@@ -27,21 +31,22 @@ import {
   runSystemIntegrityAudit,
   setMultiBranchMode,
   SystemIntegrityReport,
-  verifyAuditChain,
 } from '../../store/erpStore';
 import { canAccessAuditLog } from '../../store/permissions';
 import { getPaymentMethodLabel } from '../../store/paymentsHelper';
 import { ErpState, Language, PermissionId, Theme } from '../../types/erp';
+import { LicenseStatusDto } from '../../types/licensing';
 
 interface ReportsProps {
   state: ErpState;
   language: Language;
   orgId: string;
+  branding?: PharmacyBranding;
 }
 
 type ReportTab = 'trial_balance' | 'income_statement' | 'balance_sheet' | 'inventory_valuation' | 'analytics';
 
-export function ReportsView({ state, language, orgId }: ReportsProps) {
+export function ReportsView({ state, language, orgId, branding }: ReportsProps) {
   const isAr = language === 'ar';
   const [activeTab, setActiveTab] = useState<ReportTab>('trial_balance');
   const accounts = state.accounts.filter((a) => a.orgId === orgId);
@@ -227,7 +232,14 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
+      <PrintDocumentHeader
+        printOnly
+        branding={branding}
+        org={state.organizations.find((o) => o.id === orgId)}
+        language={language}
+        documentTitle={tabs.find((t) => t.id === activeTab)?.label ?? (isAr ? 'تقرير صيدلاني' : 'Pharmacy Report')}
+      />
+      <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2">
         <div className="flex flex-wrap items-center gap-1">
           {tabs.map((tab) => (
             <button
@@ -414,7 +426,7 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
             </div>
             <div className="surface-panel rounded-lg p-4">
               <div className="text-[11px] text-[var(--text-muted)]">
-                {isAr ? `قريبة/منتهية ≤90 يوم (${expiringRows.length})` : `Near-Expiry / Expired ≤90d (${expiringRows.length})`}
+                {isAr ? `تنبيه صلاحية / منتهية ≤90 يوم (${expiringRows.length})` : `Expiry Alert / Expired ≤90d (${expiringRows.length})`}
               </div>
               <div className={`mt-1 text-base font-bold font-mono tabular-nums ${expiringCostMinor > 0 ? 'text-[#D97706]' : 'text-[#16A34A]'}`} dir="ltr">
                 {formatMoneyMinor(expiringCostMinor)}
@@ -425,7 +437,7 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
           <div className="surface-panel rounded-lg overflow-hidden">
             <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-semibold">{isAr ? 'تقييم التشغيلات ومخاطر الصلاحية (FEFO)' : 'Batch Valuation & Near-Expiry Risk'}</h2>
+                <h2 className="text-sm font-semibold">{isAr ? 'تقييم التشغيلات ومخاطر الصلاحية (FEFO)' : 'Batch Valuation & Expiry Alert Risk'}</h2>
                 <div className="text-xs text-[var(--text-muted)]">
                   {isAr ? 'مرتّب حسب الأقرب لانتهاء الصلاحية عبر جميع فروع المؤسسة.' : 'Sorted by earliest expiry date across all organization branches.'}
                 </div>
@@ -494,7 +506,7 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
                         {r.risk === 'expired'
                           ? isAr ? 'منتهي الصلاحية' : 'Expired'
                           : r.risk === 'near_expiry'
-                            ? isAr ? 'قريب الانتهاء' : 'Near Expiry'
+                            ? isAr ? 'تنبيه صلاحية' : 'Expiry Alert'
                             : isAr ? 'سليم' : 'Healthy'}
                       </td>
                     </tr>
@@ -675,7 +687,7 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
 
           <div className="surface-panel rounded-lg overflow-hidden">
             <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-sm font-semibold">
-              {isAr ? 'الأصناف الأكثر مبيعاً' : 'Top-Selling Medicines'}
+              {isAr ? 'الأدوية الأكثر مبيعاً' : 'Top-Selling Medicines'}
             </div>
             {topProducts.length === 0 ? (
               <div className="p-6 text-xs text-center text-[var(--text-muted)]">
@@ -685,7 +697,7 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
               <table className="w-full text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
-                    <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الصنف' : 'Medicine'}</th>
+                    <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الدواء / المستحضر' : 'Medicine'}</th>
                     <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الكمية المباعة' : 'Units Sold'}</th>
                     <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'إجمالي الإيراد (SDG)' : 'Revenue (SDG)'}</th>
                   </tr>
@@ -704,105 +716,16 @@ export function ReportsView({ state, language, orgId }: ReportsProps) {
           </div>
         </section>
       )}
+      <PrintDocumentFooter printOnly branding={branding} language={language} />
     </div>
   );
 }
 
 export function AuditLogsView({ state, language, orgId }: ReportsProps) {
-  const isAr = language === 'ar';
-  const [actionFilter, setActionFilter] = useState('ALL');
-  const [verifyResult, setVerifyResult] = useState<{ valid: boolean; checked: number; reason?: string } | null>(null);
-  const allOrgLogs = state.auditLogs.filter((l) => l.orgId === orgId);
-  const actionTypes = Array.from(new Set(allOrgLogs.map((l) => l.action)));
-  const logs = actionFilter === 'ALL' ? allOrgLogs : allOrgLogs.filter((l) => l.action === actionFilter);
-
-  return (
-    <section className="surface-panel rounded-lg overflow-hidden">
-      <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-3 text-xs">
-        <span className="text-[var(--text-secondary)]">
-          {isAr
-            ? 'سجل تدقيق إلحاقي متسلسل بالتجزئة (Append-Only Hash Chain).'
-            : 'Immutable hash-chained audit trail (append-only; enforced by SQLite triggers in native build).'}
-        </span>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            value={actionFilter}
-            onChange={(e) => setActionFilter(e.target.value)}
-            className="h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
-            dir="ltr"
-          >
-            <option value="ALL">{isAr ? 'جميع الإجراءات' : 'ALL ACTIONS'}</option>
-            {actionTypes.map((a) => (
-              <option key={a} value={a}>{a}</option>
-            ))}
-          </select>
-          <button
-            type="button"
-            onClick={async () => {
-              const res = await verifyAuditChain(state.auditLogs);
-              setVerifyResult(res);
-            }}
-            className="h-8 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold flex items-center gap-1.5 cursor-pointer"
-          >
-            <ShieldCheck className="w-3.5 h-3.5" />
-            {isAr ? 'التحقق من سلامة السلسلة' : 'Verify Chain'}
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              generateCsvDownload(
-                'audit_logs.csv',
-                ['Timestamp', 'Action', 'Actor', 'Resource', 'Summary', 'PrevHash', 'EntryHash'],
-                logs.map((l) => [l.createdAt, l.action, l.actor, `${l.resourceType}:${l.resourceId}`, l.summary, l.prevHash, l.entryHash])
-              )
-            }
-            className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium flex items-center gap-1.5 cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5" />
-            CSV
-          </button>
-        </div>
-      </div>
-      {verifyResult && (
-        <div className={`px-4 py-2 border-b border-[var(--border-hairline)] text-xs font-medium ${verifyResult.valid ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
-          {verifyResult.valid
-            ? isAr
-              ? `السلسلة سليمة 100% — تم التحقق من ${verifyResult.checked} سجل دون أي تلاعب.`
-              : `Integrity verified — all ${verifyResult.checked} hash-chain links are intact.`
-            : isAr
-              ? `تحذير سلامة: ${verifyResult.reason}`
-              : `Integrity failure: ${verifyResult.reason}`}
-        </div>
-      )}
-      <div className="overflow-x-auto">
-        <table className="w-full text-xs border-collapse">
-          <thead>
-            <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
-              <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الوقت' : 'Timestamp'}</th>
-              <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الإجراء' : 'Action'}</th>
-              <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'المنفذ' : 'Actor'}</th>
-              <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'التفاصيل' : 'Summary'}</th>
-              <th className="py-2.5 px-4 text-start font-medium">Hash Chain</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-[var(--border-hairline)]">
-            {logs.map((l) => (
-              <tr key={l.id}>
-                <td className="py-2.5 px-4 font-mono text-[var(--text-muted)] whitespace-nowrap" dir="ltr">{l.createdAt.slice(0, 19).replace('T', ' ')}</td>
-                <td className="py-2.5 px-4 font-mono font-semibold whitespace-nowrap" dir="ltr">{l.action}</td>
-                <td className="py-2.5 px-4 font-mono">{l.actor}</td>
-                <td className="py-2.5 px-4 text-[var(--text-secondary)]">{l.summary}</td>
-                <td className="py-2.5 px-4 font-mono text-[11px] text-[var(--text-muted)] whitespace-nowrap" dir="ltr">
-                  {l.entryHash.slice(0, 10)} ← {l.prevHash.slice(0, 7)}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  );
+  return <AuditLogPanel state={state} language={language} orgId={orgId} />;
 }
+
+export type SettingsSectionId = 'general' | 'hardware' | 'contracts' | 'users' | 'security' | 'licensing';
 
 interface SettingsProps {
   state: ErpState;
@@ -816,6 +739,7 @@ interface SettingsProps {
   isSystemAdmin: boolean;
   permissions: Set<PermissionId>;
   branding?: PharmacyBranding;
+  initialSection?: SettingsSectionId;
   onOpenBranding?: () => void;
   onUpdateFound?: (version: string | null) => void;
   onToggleLanguage: () => void;
@@ -823,6 +747,7 @@ interface SettingsProps {
   onToggleOnline: () => void;
   onUpdateState: (next: ErpState) => void;
   onCurrentAdminUpdated?: (account: StoredAdminAccount) => void;
+  onLicenseStatusChanged?: (status: LicenseStatusDto) => void;
   onOpenDocs: () => void;
 }
 
@@ -838,6 +763,7 @@ export function SettingsView({
   isSystemAdmin,
   permissions,
   branding,
+  initialSection,
   onOpenBranding,
   onUpdateFound,
   onToggleLanguage,
@@ -845,6 +771,7 @@ export function SettingsView({
   onToggleOnline,
   onUpdateState,
   onCurrentAdminUpdated,
+  onLicenseStatusChanged,
   onOpenDocs,
 }: SettingsProps) {
   const isAr = language === 'ar';
@@ -854,7 +781,15 @@ export function SettingsView({
   const canViewAudit = canAccessAuditLog(permissions, isSystemAdmin);
   const canViewContracts = isSystemAdmin || permissions.has('contracts.view') || permissions.has('contracts.manage_rules');
 
-  const [section, setSection] = useState<'general' | 'hardware' | 'contracts' | 'users' | 'security'>('general');
+  const [section, setSection] = useState<SettingsSectionId>(initialSection ?? 'general');
+  useEffect(() => {
+    if (initialSection) {
+      if (initialSection === 'security' && !canViewAudit && !isSystemAdmin) return;
+      if (initialSection === 'users' && !canManageUsers) return;
+      if (initialSection === 'contracts' && !canViewContracts) return;
+      setSection(initialSection);
+    }
+  }, [initialSection, canViewAudit, canManageUsers, canViewContracts, isSystemAdmin]);
   const [hardwareSubTab, setHardwareSubTab] = useState<'printer' | 'scanner'>('printer');
   const [hardwareSettings, setHardwareSettings] = useState<HardwareSettings>(() => loadHardwareSettings());
   const [branchModeBusy, setBranchModeBusy] = useState(false);
@@ -893,7 +828,7 @@ export function SettingsView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `pharmacy_erp_backup_v0.4.5_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `pharmacy_erp_backup_v${APP_VERSION}_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -941,7 +876,7 @@ export function SettingsView({
           }`}
         >
           <GitBranch className="w-3.5 h-3.5" />
-          <span>{isAr ? 'الإعدادات العامة والوحدات' : 'General & Features'}</span>
+          <span>{isAr ? 'إعدادات النظام' : 'System Settings'}</span>
         </button>
         <button
           type="button"
@@ -980,7 +915,7 @@ export function SettingsView({
             }`}
           >
             <Users className="w-3.5 h-3.5" />
-            <span>{isAr ? 'المستخدمون والصلاحيات' : 'Users & Permissions'}</span>
+            <span>{isAr ? 'إدارة المستخدمين والصلاحيات' : 'User Management'}</span>
           </button>
         )}
         {(canViewAudit || isSystemAdmin) && (
@@ -994,9 +929,21 @@ export function SettingsView({
             }`}
           >
             <ShieldCheck className="w-3.5 h-3.5" />
-            <span>{isAr ? 'الأمان وسجل التدقيق' : 'Security & Audit Log'}</span>
+            <span>{isAr ? 'الأمان ← سجل التدقيق' : 'Security → Audit Log'}</span>
           </button>
         )}
+        <button
+          type="button"
+          onClick={() => setSection('licensing')}
+          className={`h-9 px-3.5 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            section === 'licensing'
+              ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <KeyRound className="w-3.5 h-3.5" />
+          <span>{isAr ? 'ترخيص الجهاز' : 'Device License'}</span>
+        </button>
       </div>
 
       {/* HARDWARE TAB (RECEIPT PRINTER & BARCODE SCANNER) */}
@@ -1075,6 +1022,14 @@ export function SettingsView({
           callerPermissions={permissions}
           onUpdateState={onUpdateState}
           onCurrentAdminUpdated={onCurrentAdminUpdated}
+        />
+      )}
+
+      {/* DEVICE LICENSING TAB */}
+      {section === 'licensing' && (
+        <LicensingSettingsCard
+          language={language}
+          onLicenseStatusChanged={onLicenseStatusChanged}
         />
       )}
 
@@ -1289,11 +1244,11 @@ export function SettingsView({
           <div className="pt-2 text-xs text-[var(--text-muted)] leading-relaxed">
             {isNativeTauriRuntime()
               ? isAr
-                ? 'الإصدار v0.4.5 · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0004).'
-                : 'v0.4.5 · Runtime: Native Tauri v2 + SQLite WAL (Migration 0004).'
+                ? `الإصدار v${APP_VERSION} · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0004).`
+                : `v${APP_VERSION} · Runtime: Native Tauri v2 + SQLite WAL (Migration 0004).`
               : isAr
-                ? 'الإصدار v0.4.5 · معاينة ويب على مخزن محلي تجريبي. ملفات Windows (src-tauri/ مع الترحيل 0004) وهيكلة الخادم السحابي (services/cloud-api/ مع Dockerfile وdocker-compose.yml) جاهزة للبناء والنشر خارج بيئة المعاينة.'
-                : 'v0.4.5 · Web Preview on local sandbox store. Native Windows files (src-tauri/ w/ migration 0004) and Cloud API scaffold (services/cloud-api/ w/ Dockerfile & docker-compose.yml) are packaged for external build/deployment.'}
+                ? `الإصدار v${APP_VERSION} · معاينة ويب على مخزن محلي تجريبي. ملفات Windows (src-tauri/ مع الترحيل 0004) وهيكلة الخادم السحابي (services/cloud-api/ مع Dockerfile وdocker-compose.yml) جاهزة للبناء والنشر خارج بيئة المعاينة.`
+                : `v${APP_VERSION} · Web Preview on local sandbox store. Native Windows files (src-tauri/ w/ migration 0004) and Cloud API scaffold (services/cloud-api/ w/ Dockerfile & docker-compose.yml) are packaged for external build/deployment.`}
           </div>
         </section>
 

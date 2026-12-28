@@ -2,12 +2,12 @@ import { BankAccount, InvoicePaymentMethod, Language, SaleInvoice } from '../typ
 
 export const BANK_PAYMENT_LABEL_AR = 'بنكي';
 export const BANK_PAYMENT_LABEL_EN = 'Bank';
-export const CASH_PAYMENT_LABEL_AR = 'نقدي';
+export const CASH_PAYMENT_LABEL_AR = 'كاش';
 export const CASH_PAYMENT_LABEL_EN = 'Cash';
 export const CREDIT_PAYMENT_LABEL_AR = 'آجل';
 export const CREDIT_PAYMENT_LABEL_EN = 'Credit';
-export const MIXED_PAYMENT_LABEL_AR = 'مختلط';
-export const MIXED_PAYMENT_LABEL_EN = 'Mixed';
+export const MIXED_PAYMENT_LABEL_AR = 'كاش وبنك';
+export const MIXED_PAYMENT_LABEL_EN = 'Cash & Bank';
 
 export function getPaymentMethodLabel(
   method: InvoicePaymentMethod | 'mixed',

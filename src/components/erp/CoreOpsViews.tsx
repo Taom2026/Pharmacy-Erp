@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Barcode,
+  Calendar,
   CheckCircle2,
   Download,
   Minus,
@@ -12,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { BarcodeLabelModal } from '../BarcodeLabelModal';
+import { EditExpiryModal } from './EditExpiryModal';
 import { ReceiptPreview } from './ReceiptPreview';
 import { formatMoneyMinor, generateCsvDownload } from '../../bridge/desktopBridge';
 import { ERP_MODULES } from '../../data/architectureData';
@@ -20,7 +22,7 @@ import {
   playScannerBeep,
   ScannerKeystrokeDetector,
 } from '../../store/barcodeLookup';
-import { DEFAULT_BRANDING, PharmacyBranding } from '../../store/brandingStore';
+import { DEFAULT_BRANDING, PharmacyBranding, resolveBrandName } from '../../store/brandingStore';
 import { dispatchThermalReceiptPrint } from '../../store/hardwarePrintService';
 import { loadHardwareSettings, saveHardwareSettings } from '../../store/hardwareStore';
 import { buildReceiptPrintData } from '../../store/receiptDataBuilder';
@@ -102,7 +104,6 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
   const cashAccId = findAccountByCode(state, orgId, '1010');
   const cashBal = computeAccountBalanceMinor(state, cashAccId).netMinor;
   const pendingOutbox = state.outbox.filter((e) => e.orgId === orgId && (e.status === 'pending' || e.status === 'retry_wait')).length;
-  const recentAudits = state.auditLogs.filter((a) => a.orgId === orgId).slice(0, 6);
   const canOpen = (mod: ErpModuleId) =>
     !roleId || ERP_MODULES.find((m) => m.id === mod)?.permissions[roleId] !== 'None';
 
@@ -120,7 +121,7 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
           </div>
         </div>
         <div className="p-5 space-y-1">
-          <div className="text-xs text-[var(--text-muted)]">{isAr ? 'رصيد الصندوق النقدي' : 'Cashbox Balance'}</div>
+          <div className="text-xs text-[var(--text-muted)]">{isAr ? 'رصيد الخزن النقدية' : 'Cash Vaults Balance'}</div>
           <div className="text-xl font-bold font-mono tabular-nums text-[var(--text-primary)]" dir="ltr">
             {formatMoneyMinor(cashBal)}
           </div>
@@ -129,12 +130,12 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
           </div>
         </div>
         <div className="p-5 space-y-1">
-          <div className="text-xs text-[var(--text-muted)]">{isAr ? 'تنبيهات الصلاحية (≤ 90 يوم)' : 'Expiring ≤ 90 Days'}</div>
+          <div className="text-xs text-[var(--text-muted)]">{isAr ? 'تنبيه صلاحية الأدوية (≤ 90 يوم)' : 'Medicine Expiry Alerts (≤ 90d)'}</div>
           <div className={`text-xl font-bold font-mono tabular-nums ${expiringSoon.length > 0 ? 'text-[#D97706] dark:text-[#F59E0B]' : 'text-[var(--text-primary)]'}`}>
             {expiringSoon.length}
           </div>
           <div className="text-xs text-[var(--text-secondary)]">
-            {lowStockProducts.length} {isAr ? 'أصناف منخفضة المخزون' : 'low-stock items'}
+            {lowStockProducts.length} {isAr ? 'أدوية منخفضة المخزون' : 'low-stock medicines'}
           </div>
         </div>
         <div className="p-5 space-y-1">
@@ -190,21 +191,33 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
         </div>
       )}
 
-      {/* Alerts + Recent Audit */}
+      {/* Pharmaceutical Alerts (Audit Log moved exclusively to Settings -> Security -> Audit Log) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
         <section className="surface-panel rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-sm font-semibold">
-            {isAr ? 'تشغيلات قريبة الانتهاء' : 'Near-Expiry Batches'}
+          <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold">
+              {isAr ? 'تنبيه صلاحية الأدوية' : 'Medicine Expiry Alerts'}
+            </span>
+            {onNavigate && canOpen('inventory') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('inventory')}
+                className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+              >
+                {isAr ? 'إدارة المخزون' : 'Inventory'}
+              </button>
+            )}
           </div>
           {expiringSoon.length === 0 ? (
             <div className="p-6 text-sm text-[var(--text-secondary)]">
-              {isAr ? 'لا توجد تشغيلات قريبة الانتهاء خلال 90 يوماً.' : 'No batches expiring within 90 days.'}
+              {isAr ? 'لا توجد أدوية مقتربة من انتهاء الصلاحية خلال 90 يوماً.' : 'No medicines approaching expiry within 90 days.'}
             </div>
           ) : (
             <div className="divide-y divide-[var(--border-hairline)]">
               {expiringSoon.map((bat) => {
                 const prod = state.products.find((p) => p.id === bat.productId);
                 const left = daysUntil(bat.expiryDate);
+                const isExpired = left < 0;
                 return (
                   <div key={bat.id} className="px-4 py-3 flex items-center justify-between gap-3 text-sm">
                     <div className="min-w-0">
@@ -215,7 +228,7 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
                         {bat.lotNumber} · Qty {bat.qty}
                       </div>
                     </div>
-                    <span className="inline-flex items-center gap-1 text-xs font-mono tabular-nums text-[#D97706] dark:text-[#F59E0B] shrink-0">
+                    <span className={`inline-flex items-center gap-1 text-xs font-mono tabular-nums shrink-0 ${isExpired ? 'text-[#DC2626] font-semibold' : 'text-[#D97706] dark:text-[#F59E0B]'}`}>
                       <AlertTriangle className="w-3.5 h-3.5" />
                       {bat.expiryDate} ({left}d)
                     </span>
@@ -227,26 +240,71 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
         </section>
 
         <section className="surface-panel rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-sm font-semibold">
-            {isAr ? 'آخر أنشطة سجل التدقيق' : 'Recent Audit Activity'}
+          <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2">
+            <span className="text-sm font-semibold">
+              {isAr ? 'الأدوية منخفضة المخزون' : 'Low-Stock Medicines'}
+            </span>
+            {onNavigate && canOpen('inventory') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('inventory')}
+                className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+              >
+                {isAr ? 'مراجعة المخزون' : 'Review Stock'}
+              </button>
+            )}
           </div>
-          <div className="divide-y divide-[var(--border-hairline)]">
-            {recentAudits.map((aud) => (
-              <div key={aud.id} className="px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
-                <div className="min-w-0">
-                  <div className="font-medium text-[var(--text-primary)] truncate">{aud.summary}</div>
-                  <div className="text-[11px] font-mono text-[var(--text-muted)]" dir="ltr">
-                    {aud.action} · {aud.actor}
+          {lowStockProducts.length === 0 ? (
+            <div className="p-6 text-sm text-[var(--text-secondary)]">
+              {isAr ? 'جميع الأدوية أعلى من حد إعادة الطلب المحدد.' : 'All medicines are above their configured reorder thresholds.'}
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border-hairline)]">
+              {lowStockProducts.slice(0, 6).map((prod) => {
+                const qty = branchBatches.filter((b) => b.productId === prod.id).reduce((s, b) => s + b.qty, 0);
+                return (
+                  <div key={prod.id} className="px-4 py-3 flex items-center justify-between gap-3 text-sm">
+                    <div className="min-w-0">
+                      <div className="font-medium text-[var(--text-primary)] truncate">
+                        {isAr ? prod.tradeNameAr : prod.tradeNameEn}
+                      </div>
+                      <div className="text-xs font-mono text-[var(--text-muted)]" dir="ltr">
+                        {prod.sku} · {isAr ? `حد إعادة الطلب: ${prod.reorderLevel}` : `Reorder: ${prod.reorderLevel}`}
+                      </div>
+                    </div>
+                    <span className={`text-xs font-mono tabular-nums font-semibold shrink-0 ${qty === 0 ? 'text-[#DC2626]' : 'text-[#D97706] dark:text-[#F59E0B]'}`}>
+                      {isAr ? `المتاح: ${qty}` : `Qty: ${qty}`}
+                    </span>
                   </div>
-                </div>
-                <span className="font-mono tabular-nums text-[var(--text-muted)] shrink-0">
-                  {aud.createdAt.slice(11, 19)}
-                </span>
-              </div>
-            ))}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       </div>
+      {expirySuccessMsg && (
+        <div className="px-4 py-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 text-xs font-medium">
+          {expirySuccessMsg}
+        </div>
+      )}
+
+      <EditExpiryModal
+        batch={expiryEditBatchId ? batches.find((b) => b.id === expiryEditBatchId) ?? null : null}
+        product={(() => {
+          const target = batches.find((b) => b.id === expiryEditBatchId);
+          return target ? state.products.find((p) => p.id === target.productId) : undefined;
+        })()}
+        state={state}
+        orgId={orgId}
+        branchId={branchId}
+        actor={actor}
+        language={language}
+        onClose={() => setExpiryEditBatchId(null)}
+        onUpdated={(next, message) => {
+          onUpdateState(next);
+          setExpirySuccessMsg(message);
+        }}
+      />
     </div>
   );
 }
@@ -1767,7 +1825,7 @@ export function PosSalesView({
   );
 }
 
-export function ProductsView({ state, language, orgId, branchId, actor, onUpdateState }: SharedErpProps) {
+export function ProductsView({ state, language, orgId, branchId, actor, branding, onUpdateState }: SharedErpProps) {
   const isAr = language === 'ar';
   const [query, setQuery] = useState('');
   const [showForm, setShowForm] = useState(false);
@@ -2044,7 +2102,7 @@ export function ProductsView({ state, language, orgId, branchId, actor, onUpdate
         language={language}
         orgName={(() => {
           const o = state.organizations.find((x) => x.id === orgId);
-          return o ? (isAr ? o.nameAr : o.nameEn) : 'TOM Pharmacy ERP';
+          return resolveBrandName(branding ?? DEFAULT_BRANDING, o, language);
         })()}
         onClose={() => setLabelProduct(null)}
       />
@@ -2052,11 +2110,29 @@ export function ProductsView({ state, language, orgId, branchId, actor, onUpdate
   );
 }
 
-export function InventoryView({ state, language, orgId, branchId, actor, onUpdateState }: SharedErpProps) {
+export type InventoryTabId = 'overview' | 'batches' | 'expiry_alerts' | 'expired' | 'low_stock' | 'movements';
+
+export function InventoryView({
+  state,
+  language,
+  orgId,
+  branchId,
+  actor,
+  permissions,
+  isSystemAdmin = false,
+  onUpdateState,
+  initialTab,
+}: SharedErpProps & { initialTab?: InventoryTabId }) {
   const isAr = language === 'ar';
-  const [tab, setTab] = useState<'batches' | 'movements'>('batches');
+  const canEditExpiry = isSystemAdmin || !permissions || permissions.has('inventory.edit_expiry');
+  const [tab, setTab] = useState<InventoryTabId>(initialTab ?? 'overview');
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
   const [expiryFilter, setExpiryFilter] = useState<'all' | 'healthy' | 'near_expiry' | 'expired'>('all');
   const [adjBatchId, setAdjBatchId] = useState<string | null>(null);
+  const [expiryEditBatchId, setExpiryEditBatchId] = useState<string | null>(null);
+  const [expirySuccessMsg, setExpirySuccessMsg] = useState<string | null>(null);
   const [adjDelta, setAdjDelta] = useState('0');
   const [adjNote, setAdjNote] = useState('');
   const [err, setErr] = useState<string | null>(null);
@@ -2134,15 +2210,38 @@ export function InventoryView({ state, language, orgId, branchId, actor, onUpdat
     });
   };
 
+  const orgProducts = state.products.filter((p) => p.orgId === orgId);
+  const activeValidBatches = batches.filter((b) => b.qty > 0 && b.expiryDate >= todayIso);
+  const expiryAlertBatches = batches.filter((b) => b.qty > 0 && b.expiryDate >= todayIso && daysUntil(b.expiryDate) <= EXPIRY_WARN_DAYS);
+  const expiredBatches = batches.filter((b) => b.qty > 0 && b.expiryDate < todayIso);
+  const lowStockRows = orgProducts
+    .map((p) => ({
+      product: p,
+      availableQty: activeValidBatches.filter((b) => b.productId === p.id).reduce((s, b) => s + b.qty, 0),
+    }))
+    .filter((row) => row.availableQty <= row.product.reorderLevel);
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 w-fit rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs">
+        <div className="flex flex-wrap items-center gap-1 p-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs">
+          <button type="button" onClick={() => setTab('overview')} className={`h-8 px-3 rounded cursor-pointer font-medium ${tab === 'overview' ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
+            {isAr ? `مخزون الأدوية (${orgProducts.length})` : `Medicine Inventory (${orgProducts.length})`}
+          </button>
           <button type="button" onClick={() => setTab('batches')} className={`h-8 px-3 rounded cursor-pointer font-medium ${tab === 'batches' ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
-            {isAr ? `التشغيلات والصلاحية (${batches.length})` : `Batches & FEFO (${batches.length})`}
+            {isAr ? `إدارة التشغيلات (${batches.length})` : `Batch Management (${batches.length})`}
+          </button>
+          <button type="button" onClick={() => setTab('expiry_alerts')} className={`h-8 px-3 rounded cursor-pointer font-medium ${tab === 'expiry_alerts' ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
+            {isAr ? `تنبيه صلاحية الأدوية (${expiryAlertBatches.length})` : `Medicine Expiry Alerts (${expiryAlertBatches.length})`}
+          </button>
+          <button type="button" onClick={() => setTab('expired')} className={`h-8 px-3 rounded cursor-pointer font-medium ${tab === 'expired' ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
+            {isAr ? `الأدوية منتهية الصلاحية (${expiredBatches.length})` : `Expired Medicines (${expiredBatches.length})`}
+          </button>
+          <button type="button" onClick={() => setTab('low_stock')} className={`h-8 px-3 rounded cursor-pointer font-medium ${tab === 'low_stock' ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
+            {isAr ? `الأدوية منخفضة المخزون (${lowStockRows.length})` : `Low-Stock Medicines (${lowStockRows.length})`}
           </button>
           <button type="button" onClick={() => setTab('movements')} className={`h-8 px-3 rounded cursor-pointer font-medium ${tab === 'movements' ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'}`}>
-            {isAr ? `دفتر حركات المخزون (${movements.length})` : `Stock Ledger (${movements.length})`}
+            {isAr ? `حركة المخزون (${movements.length})` : `Stock Movements (${movements.length})`}
           </button>
         </div>
         <button
@@ -2239,7 +2338,219 @@ export function InventoryView({ state, language, orgId, branchId, actor, onUpdat
         </form>
       )}
 
-      {tab === 'batches' ? (
+      {tab === 'overview' && (
+        <section className="surface-panel rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الدواء / المستحضر' : 'Medicine'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">SKU</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'التشغيلات النشطة' : 'Active Batches'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الرصيد المتاح' : 'Available Stock'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'حد إعادة الطلب' : 'Reorder Level'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'حالة المخزون' : 'Stock Status'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {orgProducts.map((p) => {
+                  const prodBatches = activeValidBatches.filter((b) => b.productId === p.id);
+                  const totalQty = prodBatches.reduce((s, b) => s + b.qty, 0);
+                  const isLow = totalQty <= p.reorderLevel;
+                  return (
+                    <tr key={p.id} className="hover:bg-[var(--surface-subtle)]">
+                      <td className="py-2.5 px-4 font-semibold">{isAr ? p.tradeNameAr : p.tradeNameEn}</td>
+                      <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{p.sku}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end">{prodBatches.length}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{totalQty}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end text-[var(--text-muted)]">{p.reorderLevel}</td>
+                      <td className="py-2.5 px-4">
+                        <span className={`inline-flex px-2 py-0.5 rounded border text-[11px] font-semibold ${totalQty === 0 ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/25' : isLow ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'}`}>
+                          {totalQty === 0
+                            ? (isAr ? 'نفد المخزون' : 'Out of Stock')
+                            : isLow
+                              ? (isAr ? 'منخفض المخزون' : 'Low Stock')
+                              : (isAr ? 'متوفر' : 'In Stock')}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {tab === 'expiry_alerts' && (
+        <section className="surface-panel rounded-lg overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-semibold text-[var(--text-secondary)]">
+            {isAr ? `الأدوية المقتربة من انتهاء الصلاحية (≤ ${EXPIRY_WARN_DAYS} يوماً)` : `Medicines Approaching Expiry (≤ ${EXPIRY_WARN_DAYS} days)`}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'اسم الدواء' : 'Medicine Name'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'رقم التشغيلة' : 'Batch Number'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'تاريخ الانتهاء' : 'Expiry Date'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'المدة المتبقية' : 'Time Remaining'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الكمية المتاحة' : 'Available Qty'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'حالة التنبيه' : 'Alert Status'}</th>
+                  {canEditExpiry && <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'إجراء' : 'Action'}</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {expiryAlertBatches.length === 0 ? (
+                  <tr>
+                    <td colSpan={canEditExpiry ? 7 : 6} className="py-8 text-center text-[var(--text-muted)]">
+                      {isAr ? 'لا توجد تشغيلات مقتربة من انتهاء الصلاحية حالياً.' : 'No medicine batches are currently approaching expiry.'}
+                    </td>
+                  </tr>
+                ) : (
+                  expiryAlertBatches.map((b) => {
+                    const prod = state.products.find((p) => p.id === b.productId);
+                    const left = daysUntil(b.expiryDate);
+                    const critical = left <= 30;
+                    return (
+                      <tr key={b.id} className="hover:bg-[var(--surface-subtle)]">
+                        <td className="py-2.5 px-4 font-semibold">{isAr ? prod?.tradeNameAr : prod?.tradeNameEn}</td>
+                        <td className="py-2.5 px-4 font-mono" dir="ltr">{b.lotNumber}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums" dir="ltr">{b.expiryDate}</td>
+                        <td className={`py-2.5 px-4 font-mono tabular-nums text-end font-semibold ${critical ? 'text-[#DC2626]' : 'text-[#D97706]'}`}>
+                          {isAr ? `${left} يوم` : `${left} days`}
+                        </td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{b.qty}</td>
+                        <td className="py-2.5 px-4">
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${critical ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/25' : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'}`}>
+                            <AlertTriangle className="w-3 h-3" />
+                            <span>{critical ? (isAr ? 'عاجل (≤30 يوم)' : 'Urgent (≤30d)') : (isAr ? 'تنبيه صلاحية' : 'Expiry Alert')}</span>
+                          </span>
+                        </td>
+                        {canEditExpiry && (
+                          <td className="py-2.5 px-4 text-end whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => setExpiryEditBatchId(b.id)}
+                              className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
+                            >
+                              <Calendar className="w-3.5 h-3.5" />
+                              {isAr ? 'تعديل تاريخ الصلاحية' : 'Edit Expiry Date'}
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {tab === 'expired' && (
+        <section className="surface-panel rounded-lg overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-semibold text-[#DC2626]">
+            {isAr ? 'الأدوية والتشغيلات منتهية الصلاحية (محظورة من الصرف)' : 'Expired Medicines & Batches (Blocked from Dispensing)'}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'اسم الدواء' : 'Medicine Name'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'رقم التشغيلة' : 'Batch Number'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'تاريخ الانتهاء' : 'Expiry Date'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الكمية' : 'Qty'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'إجراء' : 'Action'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {expiredBatches.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-[var(--text-muted)]">
+                      {isAr ? 'لا توجد أدوية منتهية الصلاحية في المخزون.' : 'No expired medicines found in inventory.'}
+                    </td>
+                  </tr>
+                ) : (
+                  expiredBatches.map((b) => {
+                    const prod = state.products.find((p) => p.id === b.productId);
+                    return (
+                      <tr key={b.id} className="hover:bg-[var(--surface-subtle)]">
+                        <td className="py-2.5 px-4 font-semibold">{isAr ? prod?.tradeNameAr : prod?.tradeNameEn}</td>
+                        <td className="py-2.5 px-4 font-mono" dir="ltr">{b.lotNumber}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-[#DC2626] font-semibold" dir="ltr">{b.expiryDate}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{b.qty}</td>
+                        <td className="py-2.5 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
+                          {canEditExpiry && (
+                            <button
+                              type="button"
+                              onClick={() => setExpiryEditBatchId(b.id)}
+                              className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
+                            >
+                              <Calendar className="w-3.5 h-3.5" />
+                              {isAr ? 'تعديل تاريخ الصلاحية' : 'Edit Expiry Date'}
+                            </button>
+                          )}
+                          <button type="button" onClick={() => setAdjBatchId(b.id)} className="text-[#DC2626] hover:underline cursor-pointer">
+                            {isAr ? 'تسوية / إتلاف' : 'Adjust'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {tab === 'low_stock' && (
+        <section className="surface-panel rounded-lg overflow-hidden">
+          <div className="px-4 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs font-semibold text-[var(--text-secondary)]">
+            {isAr ? 'الأدوية التي وصلت إلى حد إعادة الطلب أو دونه' : 'Medicines At or Below Reorder Threshold'}
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs border-collapse">
+              <thead>
+                <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'اسم الدواء' : 'Medicine Name'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">SKU</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الرصيد المتاح' : 'Available Stock'}</th>
+                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'حد إعادة الطلب' : 'Reorder Level'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الحالة' : 'Status'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-hairline)]">
+                {lowStockRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-[var(--text-muted)]">
+                      {isAr ? 'لا توجد أدوية منخفضة المخزون حالياً.' : 'No low-stock medicines at this time.'}
+                    </td>
+                  </tr>
+                ) : (
+                  lowStockRows.map(({ product, availableQty }) => (
+                    <tr key={product.id} className="hover:bg-[var(--surface-subtle)]">
+                      <td className="py-2.5 px-4 font-semibold">{isAr ? product.tradeNameAr : product.tradeNameEn}</td>
+                      <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{product.sku}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{availableQty}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end text-[var(--text-muted)]">{product.reorderLevel}</td>
+                      <td className="py-2.5 px-4">
+                        <span className={`inline-flex px-2 py-0.5 rounded border text-[11px] font-semibold ${availableQty === 0 ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/25' : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'}`}>
+                          {availableQty === 0 ? (isAr ? 'نفد المخزون' : 'Out of Stock') : (isAr ? 'منخفض المخزون' : 'Low Stock')}
+                        </span>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {tab === 'batches' && (
         <section className="surface-panel rounded-lg overflow-hidden">
           <div className="px-4 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-semibold text-[var(--text-secondary)]">
@@ -2253,7 +2564,7 @@ export function InventoryView({ state, language, orgId, branchId, actor, onUpdat
             >
               <option value="all">{isAr ? 'كل الحالات' : 'All statuses'}</option>
               <option value="healthy">{isAr ? `سليمة (>${EXPIRY_WARN_DAYS} يوم)` : `Healthy (>${EXPIRY_WARN_DAYS}d)`}</option>
-              <option value="near_expiry">{isAr ? `قريبة الانتهاء (≤${EXPIRY_WARN_DAYS} يوم)` : `Near expiry (≤${EXPIRY_WARN_DAYS}d)`}</option>
+              <option value="near_expiry">{isAr ? `تنبيه صلاحية (≤${EXPIRY_WARN_DAYS} يوم)` : `Expiry alert (≤${EXPIRY_WARN_DAYS}d)`}</option>
               <option value="expired">{isAr ? 'منتهية الصلاحية (محظورة)' : 'Expired (blocked)'}</option>
             </select>
           </div>
@@ -2261,8 +2572,8 @@ export function InventoryView({ state, language, orgId, branchId, actor, onUpdat
             <table className="w-full text-xs border-collapse">
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
-                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الصنف' : 'Medicine'}</th>
-                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'رقم التشغيلة' : 'Lot No'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الدواء' : 'Medicine'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'رقم التشغيلة' : 'Batch No'}</th>
                   <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'المستودع' : 'Warehouse'}</th>
                   <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'تاريخ الانتهاء' : 'Expiry'}</th>
                   <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الكمية' : 'Qty'}</th>
@@ -2283,8 +2594,18 @@ export function InventoryView({ state, language, orgId, branchId, actor, onUpdat
                         {b.expiryDate} ({d}d){isExpired ? (isAr ? ' · منتهية' : ' · EXPIRED') : ''}
                       </td>
                       <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{b.qty}</td>
-                      <td className="py-2.5 px-4 text-end">
-                        <button type="button" onClick={() => setAdjBatchId(b.id)} className="text-[var(--accent)] hover:underline cursor-pointer">
+                      <td className="py-2.5 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
+                        {canEditExpiry && (
+                          <button
+                            type="button"
+                            onClick={() => setExpiryEditBatchId(b.id)}
+                            className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
+                          >
+                            <Calendar className="w-3.5 h-3.5" />
+                            {isAr ? 'تعديل تاريخ الصلاحية' : 'Edit Expiry Date'}
+                          </button>
+                        )}
+                        <button type="button" onClick={() => setAdjBatchId(b.id)} className="text-[var(--text-secondary)] hover:underline cursor-pointer">
                           {isAr ? 'تسوية' : 'Adjust'}
                         </button>
                       </td>
@@ -2302,17 +2623,19 @@ export function InventoryView({ state, language, orgId, branchId, actor, onUpdat
             </table>
           </div>
         </section>
-      ) : (
+      )}
+
+      {tab === 'movements' && (
         <section className="surface-panel rounded-lg overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-xs border-collapse">
               <thead>
                 <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-[var(--text-muted)]">
-                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'النوع' : 'Type'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'نوع الحركة' : 'Movement Type'}</th>
                   <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'المرجع' : 'Ref'}</th>
                   <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'التغير' : 'Delta'}</th>
                   <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'ملاحظة' : 'Note'}</th>
-                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'المنفذ' : 'Actor'}</th>
+                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'المستخدم' : 'User'}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)]">

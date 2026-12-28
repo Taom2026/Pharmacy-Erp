@@ -15,6 +15,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { ROLES } from '../data/architectureData';
+import { DEFAULT_BRANDING, PharmacyBranding, resolveBrandName } from '../store/brandingStore';
 import { Branch, ErpModuleId, Language, Organization, RoleId, Theme } from '../types/erp';
 
 export interface HeaderAlertItem {
@@ -31,6 +32,7 @@ interface DesktopHeaderProps {
   sidebarCollapsed: boolean;
   isOnline: boolean;
   org: Organization;
+  branding?: PharmacyBranding;
   branches: Branch[];
   activeBranchId: string;
   multiBranchEnabled: boolean;
@@ -54,6 +56,7 @@ export function DesktopHeader({
   sidebarCollapsed,
   isOnline,
   org,
+  branding,
   branches,
   activeBranchId,
   multiBranchEnabled,
@@ -95,7 +98,7 @@ export function DesktopHeader({
 
         <div className="flex items-center gap-2 text-sm min-w-0">
           <span className="hidden sm:inline font-medium text-[var(--text-secondary)] whitespace-nowrap truncate max-w-[200px]">
-            {isAr ? org.nameAr : org.nameEn}
+            {resolveBrandName(branding ?? DEFAULT_BRANDING, org, language)}
           </span>
           <span className="hidden sm:inline text-[var(--text-muted)]" aria-hidden="true">/</span>
           <span className="font-semibold text-[var(--text-primary)] whitespace-nowrap truncate">

@@ -208,7 +208,7 @@ describe('Prescription Number Removal & Bank Payment ("بنكي") Upgrade', () =
     assert.equal(BANK_PAYMENT_LABEL_AR, 'بنكي');
     assert.equal(getPaymentMethodLabel('bank', 'ar'), 'بنكي');
     assert.equal(getPaymentMethodLabel('bank', 'en'), 'Bank');
-    assert.equal(getPaymentMethodLabel('cash', 'ar'), 'نقدي');
+    assert.equal(getPaymentMethodLabel('cash', 'ar'), 'كاش');
     assert.equal(getPaymentMethodLabel('credit', 'ar'), 'آجل');
     assert.equal(getPaymentMethodLabel('mixed', 'ar'), 'مختلط');
   });
@@ -408,7 +408,7 @@ describe('Prescription Number Removal & Bank Payment ("بنكي") Upgrade', () =
       language: 'ar',
       banks: cashSale.state.banks,
     });
-    assert.equal(cashReceipt.paymentMethodLabel, 'نقدي');
+    assert.equal(cashReceipt.paymentMethodLabel, 'كاش');
     assert.equal(cashReceipt.paymentLines.length, 1);
     assert.equal(cashReceipt.paymentLines[0].bankName, null);
 

@@ -10,6 +10,8 @@ import {
   XCircle,
 } from 'lucide-react';
 import { formatMoneyMinor, generateCsvDownload } from '../../bridge/desktopBridge';
+import { PharmacyBranding } from '../../store/brandingStore';
+import { PrintDocumentFooter, PrintDocumentHeader } from './PrintDocumentFrame';
 import {
   buildMonthlyInstitutionStatement,
   computeAccountBalanceMinor,
@@ -38,6 +40,7 @@ interface Props {
   actor: string;
   isSystemAdmin: boolean;
   permissions: Set<PermissionId>;
+  branding?: PharmacyBranding;
   onUpdateState: (next: ErpState) => void;
 }
 
@@ -58,6 +61,7 @@ export function MedicalClaimsView({
   actor,
   isSystemAdmin,
   permissions,
+  branding,
   onUpdateState,
 }: Props) {
   const isAr = language === 'ar';
@@ -590,10 +594,19 @@ export function MedicalClaimsView({
 
           {statement && (
             <div className="space-y-4">
+              <PrintDocumentHeader
+                branding={branding}
+                org={state.organizations.find((o) => o.id === orgId)}
+                language={language}
+                documentTitle={isAr ? 'كشف حساب شهري' : 'Monthly Account Statement'}
+                subtitle={isAr ? statement.institutionNameAr : statement.institutionNameEn}
+                referenceNo={statement.contractNumber}
+                periodLabel={`${statement.periodStart} → ${statement.periodEnd}`}
+              />
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <div>
-                  <h3 className="text-base font-bold">
-                    {isAr ? `كشف حساب شهري — ${statement.institutionNameAr}` : `Monthly Statement — ${statement.institutionNameEn}`}
+                  <h3 className="text-sm font-bold text-[var(--text-secondary)]">
+                    {isAr ? `ملخص المطالبات — ${statement.institutionNameAr}` : `Claims Summary — ${statement.institutionNameEn}`}
                   </h3>
                   <div className="text-xs font-mono text-[var(--text-muted)]" dir="ltr">
                     Contract: {statement.contractNumber} · Period: {statement.periodStart} → {statement.periodEnd}
@@ -663,6 +676,7 @@ export function MedicalClaimsView({
                   </tbody>
                 </table>
               </div>
+              <PrintDocumentFooter branding={branding} language={language} />
             </div>
           )}
         </section>
@@ -794,7 +808,7 @@ export function MedicalClaimsView({
                 className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
               >
                 <option value="bank">{isAr ? `${BANK_PAYMENT_LABEL_AR} (GL 1020)` : 'Bank (GL 1020)'}</option>
-                <option value="cash">{isAr ? 'نقدي (GL 1010)' : 'Cashbox (GL 1010)'}</option>
+                <option value="cash">{isAr ? 'كاش (GL 1010)' : 'Cash Vault (GL 1010)'}</option>
               </select>
             </label>
             {payMethod === 'bank' && (

@@ -31,6 +31,12 @@ import {
   updateEmployeeAccount,
 } from '../../store/erpStore';
 import {
+  formatAuditDateTime,
+  getAuditActionMeta,
+  redactSensitiveAuditText,
+} from '../../store/auditLogHelper';
+import {
+  canAccessAuditLog,
   PERMISSION_CATALOG,
   PermissionDefinition,
   ROLE_DEFAULT_PERMISSIONS,
@@ -431,12 +437,14 @@ export function UserManagementPanel({
     onUpdateState(nextState);
   };
 
+  const canViewUserAudit = canAccessAuditLog(callerPermissions, isSystemAdmin);
+
   const activityLogs = useMemo(() => {
-    if (!activityUser) return [];
+    if (!activityUser || !canViewUserAudit) return [];
     return state.auditLogs
       .filter((l) => l.orgId === orgId && l.actor.toLowerCase() === activityUser.toLowerCase())
       .slice(0, 40);
-  }, [activityUser, state.auditLogs, orgId]);
+  }, [activityUser, canViewUserAudit, state.auditLogs, orgId]);
 
   if (!canManageUsers && !isSystemAdmin) {
     return (
@@ -643,14 +651,16 @@ export function UserManagementPanel({
                             >
                               <KeyRound className="w-3 h-3" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => setActivityUser(emp.username)}
-                              title={isAr ? 'سجل نشاط المستخدم' : 'View activity'}
-                              className="h-7 px-2 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] flex items-center gap-1 cursor-pointer"
-                            >
-                              <Activity className="w-3 h-3" />
-                            </button>
+                            {canViewUserAudit && (
+                              <button
+                                type="button"
+                                onClick={() => setActivityUser(emp.username)}
+                                title={isAr ? 'سجل التدقيق للمستخدم' : 'View audit log'}
+                                className="h-7 px-2 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] flex items-center gap-1 cursor-pointer"
+                              >
+                                <Activity className="w-3 h-3" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleToggleActive(emp)}
@@ -1084,13 +1094,14 @@ export function UserManagementPanel({
         </div>
       )}
 
-      {/* User Activity Drawer */}
-      {activityUser && (
+      {/* User Activity Drawer (restricted to security.audit_log permission) */}
+      {activityUser && canViewUserAudit && (
         <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true">
           <div className="surface-panel rounded-xl w-full max-w-2xl max-h-[80vh] flex flex-col overflow-hidden shadow-xl">
             <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between">
-              <h3 className="text-sm font-bold font-mono" dir="ltr">
-                {isAr ? 'سجل نشاط المستخدم:' : 'Activity Log:'} {activityUser}
+              <h3 className="text-sm font-bold">
+                {isAr ? 'سجل التدقيق للمستخدم:' : 'Audit Log:'}{' '}
+                <span className="font-mono" dir="ltr">{activityUser}</span>
               </h3>
               <button
                 type="button"
@@ -1103,20 +1114,27 @@ export function UserManagementPanel({
             <div className="flex-1 overflow-y-auto divide-y divide-[var(--border-hairline)]">
               {activityLogs.length === 0 ? (
                 <div className="p-8 text-center text-xs text-[var(--text-muted)]">
-                  {isAr ? 'لا يوجد نشاط مسجل لهذا المستخدم بعد.' : 'No recorded activity for this user yet.'}
+                  {isAr ? 'لا توجد سجلات تدقيق لهذا المستخدم بعد.' : 'No recorded audit entries for this user yet.'}
                 </div>
               ) : (
-                activityLogs.map((log) => (
-                  <div key={log.id} className="px-5 py-3 text-xs space-y-0.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold text-[var(--accent)]">{log.action}</span>
-                      <span className="font-mono text-[11px] text-[var(--text-muted)]" dir="ltr">
-                        {log.createdAt.replace('T', ' ').slice(0, 19)}
-                      </span>
+                activityLogs.map((log) => {
+                  const meta = getAuditActionMeta(log.action, log.summary);
+                  return (
+                    <div key={log.id} className="px-5 py-3 text-xs space-y-0.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[var(--accent)]">
+                          {isAr ? meta.labelAr : meta.labelEn}
+                        </span>
+                        <span className="font-mono text-[11px] text-[var(--text-muted)]" dir="ltr">
+                          {formatAuditDateTime(log.createdAt)}
+                        </span>
+                      </div>
+                      <div className="text-[var(--text-secondary)]">
+                        {redactSensitiveAuditText(log.summary)}
+                      </div>
                     </div>
-                    <div className="text-[var(--text-secondary)]">{log.summary}</div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

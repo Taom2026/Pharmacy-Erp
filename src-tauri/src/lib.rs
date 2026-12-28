@@ -1,8 +1,13 @@
 pub mod commands;
 pub mod db;
 pub mod hardware;
+pub mod licensing;
 
 use db::DatabaseState;
+use licensing::commands::ManagedLicenseService;
+use licensing::service::LicenseService;
+use licensing::windows_keystore::{resolve_license_dir, WindowsCngDpapiProvider};
+use std::sync::Arc;
 use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -18,6 +23,12 @@ pub fn run() {
             let state = DatabaseState::open_and_migrate(&data_dir)
                 .expect("Failed to initialize local SQLite database");
             app.manage(state);
+            let license_dir = resolve_license_dir(&data_dir);
+            let license_service = LicenseService::new(
+                license_dir,
+                Box::new(WindowsCngDpapiProvider::new()),
+            );
+            app.manage(ManagedLicenseService(Arc::new(license_service)));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -44,6 +55,11 @@ pub fn run() {
             hardware::printer_commands::test_printer_connection,
             hardware::printer_commands::print_receipt_raster,
             hardware::printer_commands::print_escpos_test_slip,
+            licensing::commands::license_get_status,
+            licensing::commands::license_get_device_request,
+            licensing::commands::license_activate_key,
+            licensing::commands::license_import_revocation_list,
+            licensing::commands::license_check_online_revocation,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running Pharmacy Chain ERP desktop shell");
