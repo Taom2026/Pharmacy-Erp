@@ -47,7 +47,7 @@ export function DesktopStatusBar({
           {lastSyncAt ? lastSyncAt.slice(11, 19) : isAr ? 'لم تتم' : 'Never'}
         </span>
         <span className="text-[var(--text-muted)]" aria-hidden="true">·</span>
-        <span>v0.4.3</span>
+        <span>v0.4.4</span>
       </div>
     </footer>
   );

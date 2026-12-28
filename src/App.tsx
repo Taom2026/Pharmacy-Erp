@@ -588,7 +588,7 @@ export default function App() {
         <TitleBar
           t={{
             ...t,
-            phaseTag: isAr ? 'الإصدار الاحترافي الآمن · v0.4.3' : 'Hardened Professional Suite · v0.4.3',
+            phaseTag: isAr ? 'الإصدار الاحترافي الآمن · v0.4.4' : 'Hardened Professional Suite · v0.4.4',
           }}
           branding={branding}
           brandTitle={resolveBrandName(branding, org, language)}
