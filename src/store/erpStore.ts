@@ -30,6 +30,30 @@ import {
   Supplier,
   SyncOutboxEvent,
 } from '../types/erp';
+import {
+  BeneficiaryType,
+  ContractInvoiceSnapshot,
+  MedicalClaim,
+  MedicalClaimPayment,
+  MedicalClaimSubmission,
+  MedicalContractRule,
+  MedicalInstitution,
+} from '../types/erp';
+import {
+  calculateContractInvoice,
+  computeClaimAfterPayment,
+  detectRuleConflicts,
+  isValidIsoDate,
+  resolveApplicableRule,
+  validateBeneficiaryInput,
+  validateClaimSubmissionSelection,
+  validateContractRule,
+} from './medicalContractsEngine';
+import {
+  buildMedicalReceivableAccount,
+  createDefaultMedicalContractsForOrg,
+  MEDICAL_RECEIVABLE_GL_CODE,
+} from './medicalContractsSeed';
 import { createInitialErpState, ERP_SCHEMA_VERSION } from './seedData';
 
 const STORE_KEY = 'pharmacy_chain_erp_mvp_store_v1';
@@ -57,16 +81,42 @@ export function isMultiBranchEnabled(state: ErpState): boolean {
 }
 
 /**
- * Safely migrates v1 state snapshots to v2 without deleting any business records,
+ * Safely migrates v1/v2 state snapshots to v3 without deleting any business records,
  * employees, accounting entries, inventory batches, or audit history.
+ * Non-destructively adds GL account 1120 and default configurable medical contract institutions
+ * ONLY when an organization does not yet have any medical institutions configured.
  */
 export function migrateErpStateToLatest(parsed: ErpState): ErpState {
   const firstOrg = parsed.organizations[0];
   const defaultLoc = resolveDefaultLocationId(parsed, firstOrg?.id);
   const existingFeatures = parsed.features;
+  const nowIso = new Date().toISOString();
+
+  const accounts = [...parsed.accounts];
+  const medicalInstitutions = Array.isArray(parsed.medicalInstitutions)
+    ? [...parsed.medicalInstitutions]
+    : [];
+  const medicalContractRules = Array.isArray(parsed.medicalContractRules)
+    ? [...parsed.medicalContractRules]
+    : [];
+
+  for (const org of parsed.organizations) {
+    const has1120 = accounts.some((a) => a.orgId === org.id && a.code === MEDICAL_RECEIVABLE_GL_CODE);
+    if (!has1120) {
+      accounts.push(buildMedicalReceivableAccount(org.id));
+    }
+    const orgHasInstitutions = medicalInstitutions.some((i) => i.orgId === org.id);
+    if (!orgHasInstitutions) {
+      const seeded = createDefaultMedicalContractsForOrg(org.id, 'migration-v3', nowIso);
+      medicalInstitutions.push(...seeded.institutions);
+      medicalContractRules.push(...seeded.rules);
+    }
+  }
+
   return {
     ...parsed,
     schemaVersion: ERP_SCHEMA_VERSION,
+    accounts,
     features: {
       multiBranchEnabled:
         typeof existingFeatures?.multiBranchEnabled === 'boolean'
@@ -76,8 +126,8 @@ export function migrateErpStateToLatest(parsed: ErpState): ErpState {
         typeof existingFeatures?.defaultLocationId === 'string' && existingFeatures.defaultLocationId
           ? existingFeatures.defaultLocationId
           : defaultLoc,
-      updatedAt: existingFeatures?.updatedAt ?? new Date().toISOString(),
-      updatedBy: existingFeatures?.updatedBy ?? 'migration-v2',
+      updatedAt: existingFeatures?.updatedAt ?? nowIso,
+      updatedBy: existingFeatures?.updatedBy ?? 'migration-v3',
     },
     purchaseReturns: Array.isArray(parsed.purchaseReturns) ? parsed.purchaseReturns : [],
     salesReturns: Array.isArray(parsed.salesReturns) ? parsed.salesReturns : [],
@@ -85,6 +135,12 @@ export function migrateErpStateToLatest(parsed: ErpState): ErpState {
     shiftHistory: Array.isArray(parsed.shiftHistory) ? parsed.shiftHistory : [],
     vouchers: Array.isArray(parsed.vouchers) ? parsed.vouchers : [],
     exchangeRates: Array.isArray(parsed.exchangeRates) ? parsed.exchangeRates : [],
+    medicalInstitutions,
+    medicalContractRules,
+    medicalClaims: Array.isArray(parsed.medicalClaims) ? parsed.medicalClaims : [],
+    medicalClaimSubmissions: Array.isArray(parsed.medicalClaimSubmissions) ? parsed.medicalClaimSubmissions : [],
+    medicalClaimPayments: Array.isArray(parsed.medicalClaimPayments) ? parsed.medicalClaimPayments : [],
+    claimSeq: typeof parsed.claimSeq === 'number' && parsed.claimSeq >= 1 ? parsed.claimSeq : 1,
   };
 }
 
@@ -95,7 +151,7 @@ export function loadErpState(): ErpState {
     const parsed = JSON.parse(raw) as ErpState;
     if (
       !parsed ||
-      (parsed.schemaVersion !== 1 && parsed.schemaVersion !== ERP_SCHEMA_VERSION) ||
+      (parsed.schemaVersion !== 1 && parsed.schemaVersion !== 2 && parsed.schemaVersion !== ERP_SCHEMA_VERSION) ||
       !Array.isArray(parsed.organizations) ||
       parsed.organizations.length === 0 ||
       !Array.isArray(parsed.branches) ||
@@ -234,6 +290,19 @@ async function appendAuditAndOutbox(
   return { audit, outboxEvent };
 }
 
+export interface SaleContractCheckoutInput {
+  institutionId: string;
+  beneficiaryCode: string;
+  beneficiaryName: string;
+  beneficiaryType?: BeneficiaryType | '';
+  relationship?: 'same_person' | 'first_degree_relative' | '' | null;
+  prescriptionNo?: string;
+  overridePatientRateBps?: number;
+  overrideReason?: string;
+  canOverride?: boolean;
+  canInvoiceContract?: boolean;
+}
+
 export async function postSaleTransaction(
   state: ErpState,
   input: {
@@ -244,6 +313,9 @@ export async function postSaleTransaction(
     paymentMethod: 'cash' | 'bank' | 'credit';
     items: { productId: string; qty: number }[];
     prescriptionId?: string | null;
+    invoiceType?: 'cash' | 'medical_contract';
+    requestedDiscountMinor?: number;
+    contract?: SaleContractCheckoutInput;
   }
 ): Promise<{ ok: true; state: ErpState; invoice: SaleInvoice } | { ok: false; error: string }> {
   if (input.items.length === 0) return { ok: false, error: 'Cart is empty' };
@@ -344,20 +416,208 @@ export async function postSaleTransaction(
     }
   }
 
-  // Build balanced double-entry journal (Revenue + COGS)
+  const subtotalMinor = totalMinor;
+  const requestedDiscountMinor = Math.max(0, Math.round(input.requestedDiscountMinor ?? 0));
+  const isContract = input.invoiceType === 'medical_contract';
+
+  let finalTotalMinor = subtotalMinor;
+  let appliedDiscountMinor = 0;
+  let contractSnapshot: ContractInvoiceSnapshot | undefined;
+  let newClaim: MedicalClaim | undefined;
+  let patientChargeMinor = subtotalMinor;
+  let institutionChargeMinor = 0;
+  let nextClaimSeq = state.claimSeq ?? 1;
+
+  const jeId = makeId('je');
+  const invoiceId = makeId('inv');
+
+  if (isContract) {
+    if (!input.contract) {
+      return { ok: false, error: 'Medical contract details are required for contract invoices.' };
+    }
+    if (input.contract.canInvoiceContract === false) {
+      return { ok: false, error: 'You do not have permission to issue medical contract invoices.' };
+    }
+    const inst = (state.medicalInstitutions ?? []).find(
+      (i) => i.id === input.contract!.institutionId && i.orgId === input.orgId,
+    );
+    if (!inst) {
+      return { ok: false, error: 'Selected medical contract institution not found.' };
+    }
+    const benCheck = validateBeneficiaryInput(inst, {
+      beneficiaryCode: input.contract.beneficiaryCode ?? '',
+      beneficiaryName: input.contract.beneficiaryName ?? '',
+      beneficiaryType: input.contract.beneficiaryType ?? '',
+      relationship: input.contract.relationship ?? null,
+      prescriptionNo: input.contract.prescriptionNo ?? '',
+    });
+    if (!benCheck.ok) {
+      return { ok: false, error: benCheck.error };
+    }
+    const orgRules = (state.medicalContractRules ?? []).filter((r) => r.orgId === input.orgId);
+    const rule = resolveApplicableRule(orgRules, inst.id, todayIso, benCheck.beneficiaryType);
+    const lineCategoryAmounts = invoiceLines.map((ln) => {
+      const prd = state.products.find((p) => p.id === ln.productId);
+      return { category: prd?.category, lineTotalMinor: ln.lineTotalMinor };
+    });
+    const calc = calculateContractInvoice({
+      institution: inst,
+      rule,
+      invoiceDate: todayIso,
+      subtotalMinor,
+      requestedDiscountMinor,
+      beneficiaryType: benCheck.beneficiaryType,
+      items: lineCategoryAmounts,
+      overridePatientRateBps: input.contract.overridePatientRateBps,
+      overrideReason: input.contract.overrideReason,
+      canOverride: Boolean(input.contract.canOverride),
+    });
+    if (!calc.ok) {
+      return { ok: false, error: calc.error };
+    }
+    const b = calc.breakdown;
+    appliedDiscountMinor = b.appliedDiscountMinor;
+    finalTotalMinor = b.eligibleInvoiceMinor;
+    patientChargeMinor = b.patientContributionMinor;
+    institutionChargeMinor = b.institutionContributionMinor;
+
+    contractSnapshot = {
+      institutionId: inst.id,
+      institutionCode: inst.code,
+      institutionNameAr: inst.nameAr,
+      institutionNameEn: inst.nameEn,
+      contractNumber: inst.contractNumber,
+      ruleId: b.ruleId,
+      ruleVersion: b.ruleVersion,
+      beneficiaryCode: input.contract.beneficiaryCode.trim(),
+      beneficiaryName: input.contract.beneficiaryName.trim(),
+      beneficiaryType: benCheck.beneficiaryType,
+      relationship: benCheck.relationship,
+      prescriptionNo: (input.contract.prescriptionNo ?? '').trim(),
+      originalSubtotalMinor: b.originalSubtotalMinor,
+      appliedDiscountMinor: b.appliedDiscountMinor,
+      eligibleInvoiceMinor: b.eligibleInvoiceMinor,
+      coverageLimitMinor: b.coverageLimitMinor,
+      coveredAmountMinor: b.coveredAmountMinor,
+      excessAmountMinor: b.excessAmountMinor,
+      appliedPatientRateBps: b.appliedPatientRateBps,
+      appliedInstitutionRateBps: b.appliedInstitutionRateBps,
+      contractualPatientMinor: b.contractualPatientMinor,
+      excessPatientMinor: b.excessPatientMinor,
+      patientContributionMinor: b.patientContributionMinor,
+      institutionContributionMinor: b.institutionContributionMinor,
+      actualPatientPaymentMinor: input.paymentMethod === 'credit' ? 0 : b.patientContributionMinor,
+      patientPaymentMethod: input.paymentMethod,
+      remainingPatientBalanceMinor: input.paymentMethod === 'credit' ? b.patientContributionMinor : 0,
+      overridden: b.overridden,
+      overrideReason: b.overridden ? input.contract.overrideReason?.trim() : undefined,
+      overrideBy: b.overridden ? input.actor : undefined,
+      status: 'finalized',
+      finalizedAt: createdAt,
+      finalizedBy: input.actor,
+    };
+
+    if (institutionChargeMinor > 0) {
+      const claimNumber = `CLM-${inst.code}-${String(nextClaimSeq).padStart(5, '0')}`;
+      nextClaimSeq += 1;
+      newClaim = {
+        id: makeId('clm'),
+        orgId: input.orgId,
+        branchId: input.branchId,
+        claimNumber,
+        invoiceId,
+        receiptNo,
+        invoiceDate: todayIso,
+        institutionId: inst.id,
+        institutionNameSnapshotAr: inst.nameAr,
+        institutionNameSnapshotEn: inst.nameEn,
+        contractNumberSnapshot: inst.contractNumber,
+        ruleId: b.ruleId,
+        ruleVersion: b.ruleVersion,
+        beneficiaryCode: contractSnapshot.beneficiaryCode,
+        beneficiaryName: contractSnapshot.beneficiaryName,
+        beneficiaryType: contractSnapshot.beneficiaryType,
+        prescriptionNo: contractSnapshot.prescriptionNo,
+        invoiceTotalMinor: finalTotalMinor,
+        patientShareMinor: patientChargeMinor,
+        institutionShareMinor: institutionChargeMinor,
+        paidAmountMinor: 0,
+        rejectedAmountMinor: 0,
+        remainingBalanceMinor: institutionChargeMinor,
+        status: 'not_submitted',
+        submissionId: null,
+        submissionRefNo: null,
+        submittedAt: null,
+        rejectionReason: null,
+        reclassifiedToAccountCode: null,
+        journalEntryId: jeId,
+        createdBy: input.actor,
+        createdAt,
+        updatedAt: createdAt,
+      };
+    }
+  } else if (requestedDiscountMinor > 0) {
+    if (requestedDiscountMinor >= subtotalMinor) {
+      return { ok: false, error: 'Discount cannot equal or exceed invoice subtotal.' };
+    }
+    appliedDiscountMinor = requestedDiscountMinor;
+    finalTotalMinor = subtotalMinor - appliedDiscountMinor;
+    patientChargeMinor = finalTotalMinor;
+  }
+
+  // Enforce customer credit limit on credit sales (only against patient's credit share)
+  if (
+    input.paymentMethod === 'credit' &&
+    patientChargeMinor > 0 &&
+    customer &&
+    customer.creditLimitMinor > 0 &&
+    customer.balanceMinor + patientChargeMinor > customer.creditLimitMinor
+  ) {
+    return {
+      ok: false,
+      error: `Credit limit exceeded for ${customer.fullName} (limit ${(customer.creditLimitMinor / 100).toFixed(2)} SDG, current ${(customer.balanceMinor / 100).toFixed(2)} SDG)`,
+    };
+  }
+
+  // Build balanced double-entry journal (Revenue + COGS + optional Institutional Receivable 1120)
   const debitAccCode =
     input.paymentMethod === 'cash' ? '1010' : input.paymentMethod === 'bank' ? '1020' : '1100';
-  const jeId = makeId('je');
   const entryNo = `JE-2026-${String(state.journalSeq).padStart(4, '0')}`;
-  const jeLines: JournalLine[] = [
-    { accountId: findAccountByCode(state, input.orgId, debitAccCode), debitMinor: totalMinor, creditMinor: 0 },
-    { accountId: findAccountByCode(state, input.orgId, '4010'), debitMinor: 0, creditMinor: totalMinor },
-  ];
+  const jeLines: JournalLine[] = [];
+
+  if (patientChargeMinor > 0) {
+    jeLines.push({
+      accountId: findAccountByCode(state, input.orgId, debitAccCode),
+      debitMinor: patientChargeMinor,
+      creditMinor: 0,
+    });
+  }
+  if (institutionChargeMinor > 0) {
+    const instGlCode =
+      (state.medicalInstitutions ?? []).find((i) => i.id === input.contract?.institutionId)?.receivableGlCode ??
+      MEDICAL_RECEIVABLE_GL_CODE;
+    jeLines.push({
+      accountId: findAccountByCode(state, input.orgId, instGlCode),
+      debitMinor: institutionChargeMinor,
+      creditMinor: 0,
+    });
+  }
+  jeLines.push({
+    accountId: findAccountByCode(state, input.orgId, '4010'),
+    debitMinor: 0,
+    creditMinor: finalTotalMinor,
+  });
   if (totalCostMinor > 0) {
     jeLines.push(
       { accountId: findAccountByCode(state, input.orgId, '5010'), debitMinor: totalCostMinor, creditMinor: 0 },
       { accountId: findAccountByCode(state, input.orgId, '1200'), debitMinor: 0, creditMinor: totalCostMinor }
     );
+  }
+
+  const totalDr = jeLines.reduce((s, l) => s + l.debitMinor, 0);
+  const totalCr = jeLines.reduce((s, l) => s + l.creditMinor, 0);
+  if (totalDr !== totalCr) {
+    return { ok: false, error: `Accounting entry unbalanced (Dr ${totalDr} !== Cr ${totalCr}). Transaction aborted.` };
   }
 
   const journalEntry: JournalEntry = {
@@ -366,7 +626,9 @@ export async function postSaleTransaction(
     branchId: input.branchId,
     entryNo,
     date: createdAt.slice(0, 10),
-    description: `POS Receipt ${receiptNo} (${input.paymentMethod})`,
+    description: isContract && contractSnapshot
+      ? `Contract Sale ${receiptNo} — ${contractSnapshot.institutionNameEn} (Pt ${(patientChargeMinor / 100).toFixed(2)} / Inst ${(institutionChargeMinor / 100).toFixed(2)})`
+      : `POS Receipt ${receiptNo} (${input.paymentMethod})`,
     sourceType: 'sale',
     sourceId: receiptNo,
     status: 'posted',
@@ -375,40 +637,33 @@ export async function postSaleTransaction(
     createdAt,
   };
 
-  // Enforce customer credit limit on credit sales
-  if (
-    input.paymentMethod === 'credit' &&
-    customer &&
-    customer.creditLimitMinor > 0 &&
-    customer.balanceMinor + totalMinor > customer.creditLimitMinor
-  ) {
-    return {
-      ok: false,
-      error: `Credit limit exceeded for ${customer.fullName} (limit ${(customer.creditLimitMinor / 100).toFixed(2)} SDG, current ${(customer.balanceMinor / 100).toFixed(2)} SDG)`,
-    };
-  }
-
   const invoice: SaleInvoice = {
-    id: makeId('inv'),
+    id: invoiceId,
     orgId: input.orgId,
     branchId: input.branchId,
     receiptNo,
     customerId: input.customerId,
-    customerName: customer?.fullName ?? 'عميل نقدي',
+    customerName: isContract && contractSnapshot
+      ? contractSnapshot.beneficiaryName
+      : (customer?.fullName ?? 'عميل نقدي'),
     paymentMethod: input.paymentMethod,
+    invoiceType: isContract ? 'medical_contract' : 'cash',
+    subtotalMinor,
+    discountMinor: appliedDiscountMinor,
     currency: 'SDG',
-    totalMinor,
+    totalMinor: finalTotalMinor,
     lines: invoiceLines,
     journalEntryId: jeId,
+    contractSnapshot,
     createdBy: input.actor,
     createdAt,
   };
 
   const updatedCustomers =
-    input.paymentMethod === 'credit' && input.customerId
+    input.paymentMethod === 'credit' && input.customerId && patientChargeMinor > 0
       ? state.customers.map((c) =>
           c.id === input.customerId && c.orgId === input.orgId
-            ? { ...c, balanceMinor: c.balanceMinor + totalMinor }
+            ? { ...c, balanceMinor: c.balanceMinor + patientChargeMinor }
             : c
         )
       : state.customers;
@@ -425,11 +680,15 @@ export async function postSaleTransaction(
     orgId: input.orgId,
     branchId: input.branchId,
     actor: input.actor,
-    action: 'SALE_POSTED',
+    action: isContract
+      ? (contractSnapshot?.overridden ? 'SALE_CONTRACT_OVERRIDE' : 'SALE_CONTRACT_POSTED')
+      : 'SALE_POSTED',
     resourceType: 'sales_invoice',
     resourceId: receiptNo,
-    summary: `Posted sale ${receiptNo} (${(totalMinor / 100).toFixed(2)} SDG, ${input.paymentMethod})`,
-    eventType: 'sale.posted',
+    summary: isContract && contractSnapshot
+      ? `Contract sale ${receiptNo} (${contractSnapshot.institutionCode}, rule v${contractSnapshot.ruleVersion}, total ${(finalTotalMinor / 100).toFixed(2)}, pt ${(patientChargeMinor / 100).toFixed(2)}, inst ${(institutionChargeMinor / 100).toFixed(2)} SDG${contractSnapshot.overridden ? `, OVERRIDE: ${contractSnapshot.overrideReason}` : ''})`
+      : `Posted sale ${receiptNo} (${(finalTotalMinor / 100).toFixed(2)} SDG, ${input.paymentMethod})`,
+    eventType: isContract ? 'sale.contract_posted' : 'sale.posted',
   });
 
   const nextState: ErpState = {
@@ -440,10 +699,12 @@ export async function postSaleTransaction(
     journals: [journalEntry, ...state.journals],
     customers: updatedCustomers,
     prescriptions: updatedPrescriptions,
+    medicalClaims: newClaim ? [newClaim, ...(state.medicalClaims ?? [])] : (state.medicalClaims ?? []),
     auditLogs: [audit, ...state.auditLogs],
     outbox: [outboxEvent, ...state.outbox],
     receiptSeq: state.receiptSeq + 1,
     journalSeq: state.journalSeq + 1,
+    claimSeq: nextClaimSeq,
   };
 
   return { ok: true, state: nextState, invoice };
@@ -1093,14 +1354,33 @@ export async function postSalesReturn(
     });
   }
 
+  const linkedClaim = (state.medicalClaims ?? []).find((c) => c.invoiceId === inv.id && c.orgId === input.orgId);
+  if (linkedClaim && linkedClaim.paidAmountMinor > 0) {
+    return {
+      ok: false,
+      error: `Cannot return contract invoice ${inv.receiptNo}: institutional claim ${linkedClaim.claimNumber} already has recorded payments (${(linkedClaim.paidAmountMinor / 100).toFixed(2)} SDG). Reconcile/refund the institution receipt first.`,
+    };
+  }
+
   const creditAccCode =
     inv.paymentMethod === 'cash' ? '1010' : inv.paymentMethod === 'bank' ? '1020' : '1100';
   const jeId = makeId('je');
   const entryNo = `JE-2026-${String(state.journalSeq).padStart(4, '0')}`;
   const lines: JournalLine[] = [
     { accountId: findAccountByCode(state, input.orgId, '4010'), debitMinor: inv.totalMinor, creditMinor: 0 },
-    { accountId: findAccountByCode(state, input.orgId, creditAccCode), debitMinor: 0, creditMinor: inv.totalMinor },
   ];
+  if (inv.contractSnapshot) {
+    const ptShare = inv.contractSnapshot.patientContributionMinor;
+    const instShare = inv.contractSnapshot.institutionContributionMinor;
+    if (ptShare > 0) {
+      lines.push({ accountId: findAccountByCode(state, input.orgId, creditAccCode), debitMinor: 0, creditMinor: ptShare });
+    }
+    if (instShare > 0) {
+      lines.push({ accountId: findAccountByCode(state, input.orgId, MEDICAL_RECEIVABLE_GL_CODE), debitMinor: 0, creditMinor: instShare });
+    }
+  } else {
+    lines.push({ accountId: findAccountByCode(state, input.orgId, creditAccCode), debitMinor: 0, creditMinor: inv.totalMinor });
+  }
   if (totalCostMinor > 0) {
     lines.push(
       { accountId: findAccountByCode(state, input.orgId, '1200'), debitMinor: totalCostMinor, creditMinor: 0 },
@@ -1136,14 +1416,39 @@ export async function postSalesReturn(
     createdAt,
   };
 
+  const patientCreditReversal = inv.contractSnapshot
+    ? inv.contractSnapshot.patientContributionMinor
+    : inv.totalMinor;
   const updatedCustomers =
-    inv.paymentMethod === 'credit' && inv.customerId
+    inv.paymentMethod === 'credit' && inv.customerId && patientCreditReversal > 0
       ? state.customers.map((c) =>
           c.id === inv.customerId && c.orgId === input.orgId
-            ? { ...c, balanceMinor: Math.max(0, c.balanceMinor - inv.totalMinor) }
+            ? { ...c, balanceMinor: Math.max(0, c.balanceMinor - patientCreditReversal) }
             : c
         )
       : state.customers;
+
+  const updatedSales = inv.contractSnapshot
+    ? state.sales.map((s) =>
+        s.id === inv.id && s.contractSnapshot
+          ? { ...s, contractSnapshot: { ...s.contractSnapshot, status: 'returned' as const } }
+          : s,
+      )
+    : state.sales;
+
+  const updatedClaims = linkedClaim
+    ? (state.medicalClaims ?? []).map((c) =>
+        c.id === linkedClaim.id
+          ? {
+              ...c,
+              status: 'cancelled' as const,
+              remainingBalanceMinor: 0,
+              rejectionReason: c.rejectionReason ?? `Cancelled due to sales return ${returnNo}`,
+              updatedAt: createdAt,
+            }
+          : c,
+      )
+    : (state.medicalClaims ?? []);
 
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
     orgId: input.orgId,
@@ -1152,7 +1457,9 @@ export async function postSalesReturn(
     action: 'SALES_RETURNED',
     resourceType: 'sales_return',
     resourceId: returnNo,
-    summary: `Returned ${inv.receiptNo} (${(inv.totalMinor / 100).toFixed(2)} SDG)`,
+    summary: linkedClaim
+      ? `Returned contract sale ${inv.receiptNo} (${(inv.totalMinor / 100).toFixed(2)} SDG) & cancelled claim ${linkedClaim.claimNumber}`
+      : `Returned ${inv.receiptNo} (${(inv.totalMinor / 100).toFixed(2)} SDG)`,
     eventType: 'sale.returned',
   });
 
@@ -1162,7 +1469,9 @@ export async function postSalesReturn(
       ...state,
       batches: updatedBatches,
       movements: [...newMovements, ...state.movements],
+      sales: updatedSales,
       salesReturns: [retRecord, ...(state.salesReturns ?? [])],
+      medicalClaims: updatedClaims,
       journals: [je, ...state.journals],
       customers: updatedCustomers,
       auditLogs: [audit, ...state.auditLogs],
@@ -1464,7 +1773,7 @@ export function restoreErpStateFromJson(rawJson: string): { ok: true; state: Erp
     if (
       !parsed ||
       typeof parsed !== 'object' ||
-      (parsed.schemaVersion !== 1 && parsed.schemaVersion !== ERP_SCHEMA_VERSION) ||
+      (parsed.schemaVersion !== 1 && parsed.schemaVersion !== 2 && parsed.schemaVersion !== ERP_SCHEMA_VERSION) ||
       !Array.isArray(parsed.organizations) ||
       parsed.organizations.length === 0 ||
       !Array.isArray(parsed.branches) ||
@@ -2516,3 +2825,698 @@ export async function runSystemIntegrityAudit(
   };
 }
 
+// ---------- Medical Contracts, Institutions & Claims Operations ----------
+
+export async function upsertMedicalInstitution(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    canCreate?: boolean;
+    canEdit?: boolean;
+    institution: {
+      id?: string;
+      code: string;
+      nameAr: string;
+      nameEn: string;
+      contractNumber: string;
+      startDate: string;
+      endDate: string;
+      status: MedicalInstitution['status'];
+      eligibleCategories: string[];
+      allowCustomerDiscounts: boolean;
+      requiresBeneficiaryCode: boolean;
+      requiresBeneficiaryName: boolean;
+      requiresBeneficiaryType: boolean;
+      requiresRelationship: boolean;
+      requiresPrescriptionNo: boolean;
+      claimsCycleDays: number;
+      claimsContact?: string;
+      notes?: string;
+      attachmentNote?: string;
+    };
+  },
+): Promise<{ ok: true; state: ErpState; institution: MedicalInstitution } | { ok: false; error: string }> {
+  const data = input.institution;
+  const isEdit = Boolean(data.id);
+  if (isEdit && input.canEdit === false) {
+    return { ok: false, error: 'You do not have permission to edit medical contract institutions.' };
+  }
+  if (!isEdit && input.canCreate === false) {
+    return { ok: false, error: 'You do not have permission to create medical contract institutions.' };
+  }
+
+  const code = data.code.trim().toUpperCase();
+  const nameAr = data.nameAr.trim();
+  const nameEn = (data.nameEn.trim() || nameAr);
+  const contractNumber = data.contractNumber.trim();
+  if (!/^[A-Z0-9_-]{2,16}$/.test(code)) {
+    return { ok: false, error: 'Institution code must be 2–16 alphanumeric characters.' };
+  }
+  if (!nameAr) return { ok: false, error: 'Institution Arabic name is required.' };
+  if (!contractNumber) return { ok: false, error: 'Contract number is required.' };
+  if (!isValidIsoDate(data.startDate) || !isValidIsoDate(data.endDate)) {
+    return { ok: false, error: 'Contract start and expiration dates must be valid YYYY-MM-DD dates.' };
+  }
+  if (data.endDate < data.startDate) {
+    return { ok: false, error: 'Contract expiration date cannot precede start date.' };
+  }
+  if (!Number.isFinite(data.claimsCycleDays) || data.claimsCycleDays < 1 || data.claimsCycleDays > 365) {
+    return { ok: false, error: 'Claims cycle days must be between 1 and 365.' };
+  }
+
+  const existingList = state.medicalInstitutions ?? [];
+  const duplicateCode = existingList.some(
+    (i) => i.orgId === input.orgId && i.code.toUpperCase() === code && i.id !== data.id,
+  );
+  if (duplicateCode) {
+    return { ok: false, error: `Institution code "${code}" already exists in this organization.` };
+  }
+
+  const nowIso = new Date().toISOString();
+  const prev = data.id ? existingList.find((i) => i.id === data.id && i.orgId === input.orgId) : undefined;
+  if (isEdit && !prev) {
+    return { ok: false, error: 'Institution not found.' };
+  }
+
+  const record: MedicalInstitution = {
+    id: prev?.id ?? makeId('inst'),
+    orgId: input.orgId,
+    code,
+    nameAr,
+    nameEn,
+    contractNumber,
+    startDate: data.startDate,
+    endDate: data.endDate,
+    status: data.status,
+    eligibleCategories: data.eligibleCategories.map((c) => c.trim()).filter(Boolean),
+    allowCustomerDiscounts: Boolean(data.allowCustomerDiscounts),
+    requiresBeneficiaryCode: Boolean(data.requiresBeneficiaryCode),
+    requiresBeneficiaryName: Boolean(data.requiresBeneficiaryName),
+    requiresBeneficiaryType: Boolean(data.requiresBeneficiaryType),
+    requiresRelationship: Boolean(data.requiresRelationship),
+    requiresPrescriptionNo: Boolean(data.requiresPrescriptionNo),
+    claimsCycleDays: Math.round(data.claimsCycleDays),
+    claimsContact: data.claimsContact?.trim() ?? '',
+    notes: data.notes?.trim() ?? '',
+    attachmentNote: data.attachmentNote?.trim() ?? '',
+    receivableGlCode: prev?.receivableGlCode ?? MEDICAL_RECEIVABLE_GL_CODE,
+    createdBy: prev?.createdBy ?? input.actor,
+    createdAt: prev?.createdAt ?? nowIso,
+    updatedAt: nowIso,
+  };
+
+  // Ensure GL account 1120 exists for this org
+  const has1120 = state.accounts.some((a) => a.orgId === input.orgId && a.code === MEDICAL_RECEIVABLE_GL_CODE);
+  const nextAccounts = has1120 ? state.accounts : [...state.accounts, buildMedicalReceivableAccount(input.orgId)];
+
+  const nextInstitutions = prev
+    ? existingList.map((i) => (i.id === prev.id ? record : i))
+    : [...existingList, record];
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: prev ? 'CONTRACT_INSTITUTION_UPDATED' : 'CONTRACT_INSTITUTION_CREATED',
+    resourceType: 'medical_institution',
+    resourceId: record.code,
+    summary: `${prev ? 'Updated' : 'Created'} medical institution ${record.nameEn} (${record.code}, status=${record.status}, contract=${record.contractNumber})`,
+    eventType: prev ? 'contract.institution_updated' : 'contract.institution_created',
+  });
+
+  return {
+    ok: true,
+    institution: record,
+    state: {
+      ...state,
+      accounts: nextAccounts,
+      medicalInstitutions: nextInstitutions,
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function saveMedicalContractRuleVersion(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    canManageRules?: boolean;
+    rule: {
+      institutionId: string;
+      nameAr: string;
+      nameEn: string;
+      beneficiaryScope: MedicalContractRule['beneficiaryScope'];
+      patientRateBps: number;
+      institutionRateBps: number;
+      coverageLimitMinor: number | null;
+      maxPatientContributionMinor: number | null;
+      excessPaidByPatient: boolean;
+      allowCustomerDiscounts: boolean;
+      eligibleProductCategories: string[];
+      effectiveFrom: string;
+      effectiveTo: string | null;
+      isActive: boolean;
+      supersedesRuleId?: string | null;
+      deactivateConflicting?: boolean;
+    };
+  },
+): Promise<{ ok: true; state: ErpState; rule: MedicalContractRule } | { ok: false; error: string }> {
+  if (input.canManageRules === false) {
+    return { ok: false, error: 'You do not have permission to manage contract rules.' };
+  }
+  const inst = (state.medicalInstitutions ?? []).find(
+    (i) => i.id === input.rule.institutionId && i.orgId === input.orgId,
+  );
+  if (!inst) return { ok: false, error: 'Institution not found.' };
+
+  const validation = validateContractRule(input.rule);
+  if (!validation.valid) {
+    return { ok: false, error: validation.errors.join(' ') };
+  }
+
+  const existingRules = state.medicalContractRules ?? [];
+  const scopeRules = existingRules.filter(
+    (r) =>
+      r.orgId === input.orgId &&
+      r.institutionId === input.rule.institutionId &&
+      r.beneficiaryScope === input.rule.beneficiaryScope,
+  );
+  const maxVersion = scopeRules.reduce((max, r) => Math.max(max, r.version), 0);
+  const nextVersion = maxVersion + 1;
+
+  const newRuleId = makeId('rule');
+  const conflicts = detectRuleConflicts(
+    existingRules.filter((r) => r.orgId === input.orgId),
+    {
+      id: newRuleId,
+      institutionId: input.rule.institutionId,
+      beneficiaryScope: input.rule.beneficiaryScope,
+      effectiveFrom: input.rule.effectiveFrom,
+      effectiveTo: input.rule.effectiveTo,
+      isActive: input.rule.isActive,
+      supersedesRuleId: input.rule.supersedesRuleId ?? null,
+    },
+  );
+  if (conflicts.length > 0 && !input.rule.deactivateConflicting) {
+    return {
+      ok: false,
+      error: `Date range conflicts with active rule v${conflicts[0].version} (${conflicts[0].nameEn}). Confirm replacing the overlapping rule.`,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const newRule: MedicalContractRule = {
+    id: newRuleId,
+    orgId: input.orgId,
+    institutionId: inst.id,
+    version: nextVersion,
+    nameAr: input.rule.nameAr.trim() || `${inst.nameAr} — إصدار ${nextVersion}`,
+    nameEn: input.rule.nameEn.trim() || `${inst.nameEn} — Rule v${nextVersion}`,
+    beneficiaryScope: input.rule.beneficiaryScope,
+    patientRateBps: input.rule.patientRateBps,
+    institutionRateBps: input.rule.institutionRateBps,
+    coverageLimitMinor: input.rule.coverageLimitMinor,
+    maxPatientContributionMinor: input.rule.maxPatientContributionMinor,
+    excessPaidByPatient: Boolean(input.rule.excessPaidByPatient),
+    allowCustomerDiscounts: Boolean(input.rule.allowCustomerDiscounts),
+    eligibleProductCategories: input.rule.eligibleProductCategories.map((c) => c.trim()).filter(Boolean),
+    effectiveFrom: input.rule.effectiveFrom,
+    effectiveTo: input.rule.effectiveTo,
+    isActive: Boolean(input.rule.isActive),
+    supersedesRuleId: input.rule.supersedesRuleId ?? (conflicts[0]?.id ?? null),
+    createdBy: input.actor,
+    createdAt: nowIso,
+  };
+
+  const conflictIds = new Set(conflicts.map((c) => c.id));
+  const updatedRules = existingRules.map((r) => {
+    if (
+      r.id === input.rule.supersedesRuleId ||
+      (input.rule.deactivateConflicting && conflictIds.has(r.id))
+    ) {
+      return { ...r, isActive: false };
+    }
+    return r;
+  });
+
+  // Historical invoices and existing claims are NEVER touched — only future invoices read the new version.
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'CONTRACT_RULE_VERSION_ACTIVATED',
+    resourceType: 'medical_contract_rule',
+    resourceId: `${inst.code}-v${newRule.version}`,
+    summary: `Saved ${inst.code} rule v${newRule.version} (${newRule.beneficiaryScope}): pt=${(newRule.patientRateBps / 100).toFixed(2)}%, inst=${(newRule.institutionRateBps / 100).toFixed(2)}%, limit=${newRule.coverageLimitMinor !== null ? (newRule.coverageLimitMinor / 100).toFixed(2) : 'unlimited'} SDG`,
+    eventType: 'contract.rule_updated',
+  });
+
+  return {
+    ok: true,
+    rule: newRule,
+    state: {
+      ...state,
+      medicalContractRules: [newRule, ...updatedRules],
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function toggleMedicalContractRuleActive(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    ruleId: string;
+    isActive: boolean;
+    canManageRules?: boolean;
+  },
+): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
+  if (input.canManageRules === false) {
+    return { ok: false, error: 'You do not have permission to manage contract rules.' };
+  }
+  const existing = (state.medicalContractRules ?? []).find(
+    (r) => r.id === input.ruleId && r.orgId === input.orgId,
+  );
+  if (!existing) return { ok: false, error: 'Rule not found.' };
+  if (input.isActive) {
+    const conflicts = detectRuleConflicts(
+      (state.medicalContractRules ?? []).filter((r) => r.orgId === input.orgId),
+      { ...existing, isActive: true },
+    );
+    if (conflicts.length > 0) {
+      return {
+        ok: false,
+        error: `Cannot activate rule v${existing.version}: overlaps with active rule v${conflicts[0].version}.`,
+      };
+    }
+  }
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: input.isActive ? 'CONTRACT_RULE_ENABLED' : 'CONTRACT_RULE_DISABLED',
+    resourceType: 'medical_contract_rule',
+    resourceId: existing.id,
+    summary: `${input.isActive ? 'Activated' : 'Deactivated'} contract rule v${existing.version} (${existing.nameEn})`,
+    eventType: 'contract.rule_toggled',
+  });
+  return {
+    ok: true,
+    state: {
+      ...state,
+      medicalContractRules: (state.medicalContractRules ?? []).map((r) =>
+        r.id === existing.id ? { ...r, isActive: input.isActive } : r,
+      ),
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function submitMonthlyClaimBatch(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    institutionId: string;
+    referenceNo: string;
+    periodStart: string;
+    periodEnd: string;
+    claimIds: string[];
+    notes?: string;
+    canSubmitClaims?: boolean;
+  },
+): Promise<{ ok: true; state: ErpState; submission: MedicalClaimSubmission } | { ok: false; error: string }> {
+  if (input.canSubmitClaims === false) {
+    return { ok: false, error: 'You do not have permission to submit medical claims.' };
+  }
+  const inst = (state.medicalInstitutions ?? []).find(
+    (i) => i.id === input.institutionId && i.orgId === input.orgId,
+  );
+  if (!inst) return { ok: false, error: 'Institution not found.' };
+  const refNo = input.referenceNo.trim();
+  if (!refNo) return { ok: false, error: 'Claim submission reference number is required.' };
+  if (!isValidIsoDate(input.periodStart) || !isValidIsoDate(input.periodEnd) || input.periodEnd < input.periodStart) {
+    return { ok: false, error: 'Valid claim period start and end dates are required.' };
+  }
+
+  const dupRef = (state.medicalClaimSubmissions ?? []).some(
+    (s) =>
+      s.orgId === input.orgId &&
+      s.institutionId === inst.id &&
+      s.referenceNo.toLowerCase() === refNo.toLowerCase(),
+  );
+  if (dupRef) {
+    return { ok: false, error: `Submission reference "${refNo}" already exists for ${inst.nameEn}.` };
+  }
+
+  const orgClaims = (state.medicalClaims ?? []).filter((c) => c.orgId === input.orgId);
+  const check = validateClaimSubmissionSelection(orgClaims, inst.id, input.claimIds);
+  if (!check.ok) return { ok: false, error: check.error };
+
+  const nowIso = new Date().toISOString();
+  const submission: MedicalClaimSubmission = {
+    id: makeId('sub'),
+    orgId: input.orgId,
+    branchId: input.branchId,
+    institutionId: inst.id,
+    institutionNameSnapshot: inst.nameEn,
+    referenceNo: refNo,
+    periodStart: input.periodStart,
+    periodEnd: input.periodEnd,
+    claimIds: check.selectedClaims.map((c) => c.id),
+    invoiceCount: check.selectedClaims.length,
+    totalClaimedMinor: check.totalMinor,
+    notes: input.notes?.trim() ?? '',
+    submittedBy: input.actor,
+    submittedAt: nowIso,
+  };
+
+  const selectedSet = new Set(submission.claimIds);
+  const updatedClaims = (state.medicalClaims ?? []).map((c) =>
+    selectedSet.has(c.id)
+      ? {
+          ...c,
+          status: 'submitted' as const,
+          submissionId: submission.id,
+          submissionRefNo: refNo,
+          submittedAt: nowIso,
+          updatedAt: nowIso,
+        }
+      : c,
+  );
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'MEDICAL_CLAIMS_SUBMITTED',
+    resourceType: 'medical_claim_submission',
+    resourceId: refNo,
+    summary: `Submitted ${submission.invoiceCount} claim(s) to ${inst.nameEn} (${refNo}, ${(submission.totalClaimedMinor / 100).toFixed(2)} SDG)`,
+    eventType: 'claims.submitted',
+  });
+
+  return {
+    ok: true,
+    submission,
+    state: {
+      ...state,
+      medicalClaims: updatedClaims,
+      medicalClaimSubmissions: [submission, ...(state.medicalClaimSubmissions ?? [])],
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function recordInstitutionPayment(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    claimId: string;
+    amountMinor: number;
+    method: 'cash' | 'bank';
+    referenceNo?: string;
+    notes?: string;
+    canRecordPayments?: boolean;
+  },
+): Promise<{ ok: true; state: ErpState; payment: MedicalClaimPayment } | { ok: false; error: string }> {
+  if (input.canRecordPayments === false) {
+    return { ok: false, error: 'You do not have permission to record institutional payments.' };
+  }
+  const claim = (state.medicalClaims ?? []).find((c) => c.id === input.claimId && c.orgId === input.orgId);
+  if (!claim) return { ok: false, error: 'Claim not found.' };
+
+  const calc = computeClaimAfterPayment(claim, input.amountMinor);
+  if (!calc.ok) return { ok: false, error: calc.error };
+
+  const nowIso = new Date().toISOString();
+  const receiptNo = `MRV-${Date.now().toString().slice(-6)}`;
+  const jeId = makeId('je');
+  const debitAccCode = input.method === 'cash' ? '1010' : '1020';
+  const instGlCode =
+    (state.medicalInstitutions ?? []).find((i) => i.id === claim.institutionId)?.receivableGlCode ??
+    MEDICAL_RECEIVABLE_GL_CODE;
+
+  const je: JournalEntry = {
+    id: jeId,
+    orgId: input.orgId,
+    branchId: input.branchId,
+    entryNo: `JE-2026-${String(state.journalSeq).padStart(4, '0')}`,
+    date: nowIso.slice(0, 10),
+    description: `Institution receipt ${receiptNo} — ${claim.institutionNameSnapshotEn} (${claim.claimNumber})`,
+    sourceType: input.method,
+    sourceId: receiptNo,
+    status: 'posted',
+    lines: [
+      { accountId: findAccountByCode(state, input.orgId, debitAccCode), debitMinor: input.amountMinor, creditMinor: 0 },
+      { accountId: findAccountByCode(state, input.orgId, instGlCode), debitMinor: 0, creditMinor: input.amountMinor },
+    ],
+    createdBy: input.actor,
+    createdAt: nowIso,
+  };
+
+  const payment: MedicalClaimPayment = {
+    id: makeId('mpay'),
+    orgId: input.orgId,
+    branchId: input.branchId,
+    receiptNo,
+    institutionId: claim.institutionId,
+    claimId: claim.id,
+    amountMinor: input.amountMinor,
+    paymentMethod: input.method,
+    referenceNo: input.referenceNo?.trim() ?? '',
+    notes: input.notes?.trim() ?? '',
+    journalEntryId: jeId,
+    recordedBy: input.actor,
+    recordedAt: nowIso,
+  };
+
+  const voucher: PaymentVoucher = {
+    id: makeId('vch'),
+    orgId: input.orgId,
+    branchId: input.branchId,
+    voucherNo: receiptNo,
+    type: 'customer_receipt',
+    counterpartyName: `${claim.institutionNameSnapshotEn} (${claim.claimNumber})`,
+    paymentMethod: input.method,
+    amountMinor: input.amountMinor,
+    description: input.notes?.trim() || `Medical claim settlement (${claim.receiptNo})`,
+    journalEntryId: jeId,
+    createdBy: input.actor,
+    createdAt: nowIso,
+  };
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'MEDICAL_CLAIM_PAYMENT_POSTED',
+    resourceType: 'medical_claim',
+    resourceId: claim.claimNumber,
+    summary: `Recorded ${(input.amountMinor / 100).toFixed(2)} SDG payment for ${claim.claimNumber} (${input.method}, status=${calc.status})`,
+    eventType: 'claims.payment_posted',
+  });
+
+  return {
+    ok: true,
+    payment,
+    state: {
+      ...state,
+      medicalClaims: (state.medicalClaims ?? []).map((c) =>
+        c.id === claim.id
+          ? {
+              ...c,
+              paidAmountMinor: calc.paidAmountMinor,
+              remainingBalanceMinor: calc.remainingBalanceMinor,
+              status: calc.status,
+              updatedAt: nowIso,
+            }
+          : c,
+      ),
+      medicalClaimPayments: [payment, ...(state.medicalClaimPayments ?? [])],
+      journals: [je, ...state.journals],
+      vouchers: [voucher, ...(state.vouchers ?? [])],
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+      journalSeq: state.journalSeq + 1,
+    },
+  };
+}
+
+export async function rejectMedicalClaim(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    claimId: string;
+    reason: string;
+    /** Optional authorized reclassification target ('keep_receivable' leaves in 1120 awaiting appeal; '5100' writes off to expense; '1100' moves to patient AR). */
+    reclassifyTo?: 'keep_receivable' | '5100' | '1100';
+    canRecordPayments?: boolean;
+  },
+): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
+  if (input.canRecordPayments === false) {
+    return { ok: false, error: 'You do not have permission to reject medical claims.' };
+  }
+  const reason = input.reason.trim();
+  if (!reason) return { ok: false, error: 'Rejection reason is required.' };
+
+  const claim = (state.medicalClaims ?? []).find((c) => c.id === input.claimId && c.orgId === input.orgId);
+  if (!claim) return { ok: false, error: 'Claim not found.' };
+  if (claim.status === 'cancelled' || claim.status === 'fully_paid' || claim.status === 'rejected') {
+    return { ok: false, error: `Claim ${claim.claimNumber} cannot be rejected (status: ${claim.status}).` };
+  }
+
+  const nowIso = new Date().toISOString();
+  const rejectedAmt = claim.remainingBalanceMinor;
+  const reclassifyTo = input.reclassifyTo ?? 'keep_receivable';
+
+  let journals = state.journals;
+  let journalSeq = state.journalSeq;
+  if (reclassifyTo !== 'keep_receivable' && rejectedAmt > 0) {
+    const instGlCode =
+      (state.medicalInstitutions ?? []).find((i) => i.id === claim.institutionId)?.receivableGlCode ??
+      MEDICAL_RECEIVABLE_GL_CODE;
+    const je: JournalEntry = {
+      id: makeId('je'),
+      orgId: input.orgId,
+      branchId: input.branchId,
+      entryNo: `JE-2026-${String(journalSeq).padStart(4, '0')}`,
+      date: nowIso.slice(0, 10),
+      description: `Rejected claim reclassification ${claim.claimNumber} (${instGlCode} → ${reclassifyTo}): ${reason}`,
+      sourceType: 'manual',
+      sourceId: claim.claimNumber,
+      status: 'posted',
+      lines: [
+        { accountId: findAccountByCode(state, input.orgId, reclassifyTo), debitMinor: rejectedAmt, creditMinor: 0 },
+        { accountId: findAccountByCode(state, input.orgId, instGlCode), debitMinor: 0, creditMinor: rejectedAmt },
+      ],
+      createdBy: input.actor,
+      createdAt: nowIso,
+    };
+    journals = [je, ...journals];
+    journalSeq += 1;
+  }
+
+  // Never silently delete a rejected claim — preserve full audit & balance history.
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'MEDICAL_CLAIM_REJECTED',
+    resourceType: 'medical_claim',
+    resourceId: claim.claimNumber,
+    summary: `Rejected claim ${claim.claimNumber} (${(rejectedAmt / 100).toFixed(2)} SDG, reclassify=${reclassifyTo}): ${reason}`,
+    eventType: 'claims.rejected',
+  });
+
+  return {
+    ok: true,
+    state: {
+      ...state,
+      medicalClaims: (state.medicalClaims ?? []).map((c) =>
+        c.id === claim.id
+          ? {
+              ...c,
+              status: 'rejected' as const,
+              rejectedAmountMinor: c.rejectedAmountMinor + rejectedAmt,
+              remainingBalanceMinor: reclassifyTo === 'keep_receivable' ? rejectedAmt : 0,
+              rejectionReason: reason,
+              reclassifiedToAccountCode: reclassifyTo === 'keep_receivable' ? null : reclassifyTo,
+              updatedAt: nowIso,
+            }
+          : c,
+      ),
+      journals,
+      journalSeq,
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export interface MonthlyInstitutionStatement {
+  institutionId: string;
+  institutionNameAr: string;
+  institutionNameEn: string;
+  contractNumber: string;
+  periodStart: string;
+  periodEnd: string;
+  invoiceCount: number;
+  totalInvoiceMinor: number;
+  totalPatientShareMinor: number;
+  totalInstitutionShareMinor: number;
+  previousUnpaidBalanceMinor: number;
+  paymentsReceivedMinor: number;
+  rejectedAmountMinor: number;
+  remainingReceivableMinor: number;
+  claims: MedicalClaim[];
+}
+
+export function buildMonthlyInstitutionStatement(
+  state: ErpState,
+  input: {
+    orgId: string;
+    institutionId: string;
+    periodStart: string;
+    periodEnd: string;
+  },
+): MonthlyInstitutionStatement | null {
+  const inst = (state.medicalInstitutions ?? []).find(
+    (i) => i.id === input.institutionId && i.orgId === input.orgId,
+  );
+  if (!inst) return null;
+
+  const instClaims = (state.medicalClaims ?? []).filter(
+    (c) => c.orgId === input.orgId && c.institutionId === inst.id && c.status !== 'cancelled',
+  );
+  const periodClaims = instClaims
+    .filter((c) => c.invoiceDate >= input.periodStart && c.invoiceDate <= input.periodEnd)
+    .sort((a, b) => a.invoiceDate.localeCompare(b.invoiceDate));
+
+  const previousUnpaidBalanceMinor = instClaims
+    .filter((c) => c.invoiceDate < input.periodStart)
+    .reduce((s, c) => s + c.remainingBalanceMinor, 0);
+
+  const periodPaymentsMinor = (state.medicalClaimPayments ?? [])
+    .filter(
+      (p) =>
+        p.orgId === input.orgId &&
+        p.institutionId === inst.id &&
+        p.recordedAt.slice(0, 10) >= input.periodStart &&
+        p.recordedAt.slice(0, 10) <= input.periodEnd,
+    )
+    .reduce((s, p) => s + p.amountMinor, 0);
+
+  return {
+    institutionId: inst.id,
+    institutionNameAr: inst.nameAr,
+    institutionNameEn: inst.nameEn,
+    contractNumber: inst.contractNumber,
+    periodStart: input.periodStart,
+    periodEnd: input.periodEnd,
+    invoiceCount: periodClaims.length,
+    totalInvoiceMinor: periodClaims.reduce((s, c) => s + c.invoiceTotalMinor, 0),
+    totalPatientShareMinor: periodClaims.reduce((s, c) => s + c.patientShareMinor, 0),
+    totalInstitutionShareMinor: periodClaims.reduce((s, c) => s + c.institutionShareMinor, 0),
+    previousUnpaidBalanceMinor,
+    paymentsReceivedMinor: periodPaymentsMinor,
+    rejectedAmountMinor: periodClaims.reduce((s, c) => s + c.rejectedAmountMinor, 0),
+    remainingReceivableMinor: instClaims.reduce((s, c) => s + c.remainingBalanceMinor, 0),
+    claims: periodClaims,
+  };
+}

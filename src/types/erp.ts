@@ -49,6 +49,7 @@ export type ErpModuleId =
   | 'cashboxes'
   | 'banks'
   | 'employees'
+  | 'medical_claims'
   | 'reports'
   | 'audit_logs'
   | 'settings';
@@ -158,7 +159,17 @@ export type PermissionId =
   | 'settings.users'
   | 'settings.roles'
   | 'settings.modules'
-  | 'security.audit_log';
+  | 'security.audit_log'
+  | 'contracts.view'
+  | 'contracts.create'
+  | 'contracts.edit'
+  | 'contracts.manage_rules'
+  | 'contracts.invoice'
+  | 'contracts.override'
+  | 'contracts.submit_claims'
+  | 'contracts.record_payments'
+  | 'contracts.view_ledger'
+  | 'contracts.export_reports';
 
 export interface SystemFeatures {
   /** When false (default), the ERP operates in Single Pharmacy Mode with branch selectors hidden. */
@@ -305,12 +316,189 @@ export interface SaleInvoice {
   customerId: string | null;
   customerName: string;
   paymentMethod: 'cash' | 'bank' | 'credit';
+  invoiceType?: 'cash' | 'medical_contract';
+  subtotalMinor?: number;
+  discountMinor?: number;
   currency: 'SDG';
   totalMinor: number;
   lines: SaleInvoiceLine[];
   journalEntryId: string;
+  contractSnapshot?: ContractInvoiceSnapshot;
   createdBy: string;
   createdAt: string;
+}
+
+export type BeneficiaryType = 'employee' | 'relative_first_degree';
+export type RuleBeneficiaryScope = 'any' | BeneficiaryType;
+export type MedicalContractStatus = 'active' | 'inactive' | 'expired' | 'suspended';
+export type MedicalClaimStatus =
+  | 'not_submitted'
+  | 'submitted'
+  | 'partially_paid'
+  | 'fully_paid'
+  | 'rejected'
+  | 'cancelled';
+
+export interface MedicalInstitution {
+  id: string;
+  orgId: string;
+  code: string;
+  nameAr: string;
+  nameEn: string;
+  contractNumber: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  status: MedicalContractStatus;
+  eligibleCategories: string[];
+  allowCustomerDiscounts: boolean;
+  requiresBeneficiaryCode: boolean;
+  requiresBeneficiaryName: boolean;
+  requiresBeneficiaryType: boolean;
+  requiresRelationship: boolean;
+  requiresPrescriptionNo: boolean;
+  claimsCycleDays: number;
+  claimsContact?: string;
+  notes?: string;
+  attachmentNote?: string;
+  receivableGlCode: string; // defaults to '1120'
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MedicalContractRule {
+  id: string;
+  orgId: string;
+  institutionId: string;
+  version: number;
+  nameAr: string;
+  nameEn: string;
+  beneficiaryScope: RuleBeneficiaryScope;
+  /** Basis points 0..10000 (e.g., 2500 = 25.00%) */
+  patientRateBps: number;
+  /** Basis points 0..10000 (e.g., 7500 = 75.00%) */
+  institutionRateBps: number;
+  /** Null means unlimited coverage ceiling. Minor units (100 = 1.00 SDG). */
+  coverageLimitMinor: number | null;
+  /** Optional cap on contractual patient contribution (excluding excess). */
+  maxPatientContributionMinor: number | null;
+  /** When true, amounts above coverageLimitMinor are paid 100% by patient in cash. */
+  excessPaidByPatient: boolean;
+  /** Allow customer/invoice discounts before applying contract split. */
+  allowCustomerDiscounts: boolean;
+  /** Optional product category filter; empty array = all categories eligible. */
+  eligibleProductCategories: string[];
+  effectiveFrom: string; // YYYY-MM-DD
+  effectiveTo: string | null; // YYYY-MM-DD or null for open-ended
+  isActive: boolean;
+  supersedesRuleId?: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ContractInvoiceSnapshot {
+  institutionId: string;
+  institutionCode: string;
+  institutionNameAr: string;
+  institutionNameEn: string;
+  contractNumber: string;
+  ruleId: string;
+  ruleVersion: number;
+  beneficiaryCode: string;
+  beneficiaryName: string;
+  beneficiaryType: BeneficiaryType;
+  relationship: 'same_person' | 'first_degree_relative' | null;
+  prescriptionNo: string;
+  originalSubtotalMinor: number;
+  appliedDiscountMinor: number;
+  eligibleInvoiceMinor: number;
+  coverageLimitMinor: number | null;
+  coveredAmountMinor: number;
+  excessAmountMinor: number;
+  appliedPatientRateBps: number;
+  appliedInstitutionRateBps: number;
+  contractualPatientMinor: number;
+  excessPatientMinor: number;
+  patientContributionMinor: number;
+  institutionContributionMinor: number;
+  actualPatientPaymentMinor: number;
+  patientPaymentMethod: 'cash' | 'bank' | 'credit';
+  remainingPatientBalanceMinor: number;
+  overridden: boolean;
+  overrideReason?: string;
+  overrideBy?: string;
+  status: 'finalized' | 'returned' | 'cancelled';
+  finalizedAt: string;
+  finalizedBy: string;
+}
+
+export interface MedicalClaim {
+  id: string;
+  orgId: string;
+  branchId: string;
+  claimNumber: string;
+  invoiceId: string;
+  receiptNo: string;
+  invoiceDate: string; // YYYY-MM-DD
+  institutionId: string;
+  institutionNameSnapshotAr: string;
+  institutionNameSnapshotEn: string;
+  contractNumberSnapshot: string;
+  ruleId: string;
+  ruleVersion: number;
+  beneficiaryCode: string;
+  beneficiaryName: string;
+  beneficiaryType: BeneficiaryType;
+  prescriptionNo: string;
+  invoiceTotalMinor: number;
+  patientShareMinor: number;
+  institutionShareMinor: number;
+  paidAmountMinor: number;
+  rejectedAmountMinor: number;
+  remainingBalanceMinor: number;
+  status: MedicalClaimStatus;
+  submissionId: string | null;
+  submissionRefNo: string | null;
+  submittedAt: string | null;
+  rejectionReason: string | null;
+  reclassifiedToAccountCode?: string | null;
+  journalEntryId: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MedicalClaimSubmission {
+  id: string;
+  orgId: string;
+  branchId: string;
+  institutionId: string;
+  institutionNameSnapshot: string;
+  referenceNo: string;
+  periodStart: string; // YYYY-MM-DD
+  periodEnd: string;   // YYYY-MM-DD
+  claimIds: string[];
+  invoiceCount: number;
+  totalClaimedMinor: number;
+  notes?: string;
+  submittedBy: string;
+  submittedAt: string;
+}
+
+export interface MedicalClaimPayment {
+  id: string;
+  orgId: string;
+  branchId: string;
+  receiptNo: string;
+  institutionId: string;
+  claimId: string;
+  amountMinor: number;
+  paymentMethod: 'cash' | 'bank';
+  referenceNo?: string;
+  notes?: string;
+  journalEntryId: string;
+  recordedBy: string;
+  recordedAt: string;
 }
 
 export interface Account {
@@ -494,10 +682,16 @@ export interface ErpState {
   banks: BankAccount[];
   auditLogs: AuditLogEntry[];
   outbox: SyncOutboxEvent[];
+  medicalInstitutions?: MedicalInstitution[];
+  medicalContractRules?: MedicalContractRule[];
+  medicalClaims?: MedicalClaim[];
+  medicalClaimSubmissions?: MedicalClaimSubmission[];
+  medicalClaimPayments?: MedicalClaimPayment[];
   lastSyncAt: string | null;
   receiptSeq: number;
   journalSeq: number;
   purchaseSeq: number;
+  claimSeq?: number;
 }
 
 // Phase 0 Architecture Documentation Types (preserved for docs viewer inside Settings)

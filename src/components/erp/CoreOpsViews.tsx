@@ -26,9 +26,18 @@ import {
   updateProduct,
 } from '../../store/erpStore';
 import {
+  calculateContractInvoice,
+  formatBpsPercent,
+  parseDecimalToMinor,
+  parsePercentToBps,
+  resolveApplicableRule,
+} from '../../store/medicalContractsEngine';
+import {
+  BeneficiaryType,
   ErpModuleId,
   ErpState,
   Language,
+  PermissionId,
   Product,
   RoleId,
   SaleInvoice,
@@ -41,6 +50,8 @@ interface SharedErpProps {
   branchId: string;
   actor: string;
   roleId?: RoleId;
+  permissions?: Set<PermissionId>;
+  isSystemAdmin?: boolean;
   onUpdateState: (next: ErpState) => void;
   onNavigate?: (mod: ErpModuleId) => void;
 }
@@ -225,9 +236,14 @@ export function PosSalesView({
   orgId,
   branchId,
   actor,
+  permissions,
+  isSystemAdmin,
   onUpdateState,
 }: SharedErpProps) {
   const isAr = language === 'ar';
+  const canInvoiceContract = Boolean(isSystemAdmin || !permissions || permissions.has('contracts.invoice'));
+  const canOverrideContract = Boolean(isSystemAdmin || permissions?.has('contracts.override'));
+
   const [query, setQuery] = useState('');
   const [cart, setCart] = useState<{ productId: string; qty: number }[]>([]);
   const [customerId, setCustomerId] = useState<string>('');
@@ -237,8 +253,30 @@ export function PosSalesView({
   const [error, setError] = useState<string | null>(null);
   const [lastReceipt, setLastReceipt] = useState<SaleInvoice | null>(null);
 
+  // Medical Contract Invoice state (zero hardcoded percentages or limits — all loaded from DB/state)
+  const [invoiceType, setInvoiceType] = useState<'cash' | 'medical_contract'>('cash');
+  const [discountInput, setDiscountInput] = useState<string>('');
+  const [selectedInstId, setSelectedInstId] = useState<string>('');
+  const [beneficiaryCode, setBeneficiaryCode] = useState<string>('');
+  const [beneficiaryName, setBeneficiaryName] = useState<string>('');
+  const [beneficiaryType, setBeneficiaryType] = useState<BeneficiaryType>('employee');
+  const [relationship, setRelationship] = useState<'same_person' | 'first_degree_relative' | ''>('');
+  const [prescriptionNo, setPrescriptionNo] = useState<string>('');
+  const [overrideEnabled, setOverrideEnabled] = useState(false);
+  const [overridePatientPct, setOverridePatientPct] = useState('');
+  const [overrideReason, setOverrideReason] = useState('');
+
   const products = state.products.filter((p) => p.orgId === orgId);
   const customers = state.customers.filter((c) => c.orgId === orgId);
+  const activeInstitutions = useMemo(
+    () => (state.medicalInstitutions ?? []).filter((i) => i.orgId === orgId && i.status === 'active'),
+    [state.medicalInstitutions, orgId],
+  );
+  const contractRules = useMemo(
+    () => (state.medicalContractRules ?? []).filter((r) => r.orgId === orgId),
+    [state.medicalContractRules, orgId],
+  );
+  const selectedInst = activeInstitutions.find((i) => i.id === selectedInstId) ?? activeInstitutions[0] ?? null;
 
   const todayIso = localTodayIso();
 
@@ -302,12 +340,70 @@ export function PosSalesView({
     return sum + (p ? p.salePriceMinor * item.qty : 0);
   }, 0);
 
+  const requestedDiscountMinor = discountInput.trim() === '' ? 0 : (parseDecimalToMinor(discountInput) ?? 0);
+  const effectiveBeneficiaryType: BeneficiaryType =
+    selectedInst?.requiresRelationship
+      ? (relationship === 'first_degree_relative' ? 'relative_first_degree' : 'employee')
+      : beneficiaryType;
+
+  const applicableRule = useMemo(() => {
+    if (invoiceType !== 'medical_contract' || !selectedInst) return null;
+    return resolveApplicableRule(contractRules, selectedInst.id, todayIso, effectiveBeneficiaryType);
+  }, [invoiceType, selectedInst, contractRules, todayIso, effectiveBeneficiaryType]);
+
+  const contractPreview = useMemo(() => {
+    if (invoiceType !== 'medical_contract' || !selectedInst || cartTotalMinor <= 0) return null;
+    const overrideBps =
+      overrideEnabled && canOverrideContract && overridePatientPct.trim() !== ''
+        ? parsePercentToBps(overridePatientPct) ?? undefined
+        : undefined;
+    const lineCats = cart.map((item) => {
+      const p = products.find((x) => x.id === item.productId);
+      return { category: p?.category, lineTotalMinor: (p?.salePriceMinor ?? 0) * item.qty };
+    });
+    return calculateContractInvoice({
+      institution: selectedInst,
+      rule: applicableRule,
+      invoiceDate: todayIso,
+      subtotalMinor: cartTotalMinor,
+      requestedDiscountMinor,
+      beneficiaryType: effectiveBeneficiaryType,
+      items: lineCats,
+      overridePatientRateBps: overrideBps,
+      overrideReason: overrideEnabled ? overrideReason : undefined,
+      canOverride: canOverrideContract,
+    });
+  }, [
+    invoiceType,
+    selectedInst,
+    cartTotalMinor,
+    cart,
+    products,
+    applicableRule,
+    todayIso,
+    requestedDiscountMinor,
+    effectiveBeneficiaryType,
+    overrideEnabled,
+    canOverrideContract,
+    overridePatientPct,
+    overrideReason,
+  ]);
+
+  const patientDueMinor =
+    invoiceType === 'medical_contract' && contractPreview?.ok
+      ? contractPreview.breakdown.patientContributionMinor
+      : Math.max(0, cartTotalMinor - requestedDiscountMinor);
+
   const handleCheckout = async () => {
     setError(null);
     if (paymentMethod === 'credit' && !customerId) {
       setError(isAr ? 'يرجى اختيار عميل للبيع الآجل.' : 'Select a customer for credit sales.');
       return;
     }
+    const overrideBps =
+      overrideEnabled && canOverrideContract && overridePatientPct.trim() !== ''
+        ? parsePercentToBps(overridePatientPct) ?? undefined
+        : undefined;
     const res = await postSaleTransaction(state, {
       orgId,
       branchId,
@@ -315,6 +411,23 @@ export function PosSalesView({
       customerId: customerId || null,
       paymentMethod,
       items: cart,
+      invoiceType,
+      requestedDiscountMinor,
+      contract:
+        invoiceType === 'medical_contract' && selectedInst
+          ? {
+              institutionId: selectedInst.id,
+              beneficiaryCode,
+              beneficiaryName,
+              beneficiaryType: effectiveBeneficiaryType,
+              relationship: selectedInst.requiresRelationship ? (relationship || null) : null,
+              prescriptionNo,
+              overridePatientRateBps: overrideBps,
+              overrideReason: overrideEnabled ? overrideReason : undefined,
+              canOverride: canOverrideContract,
+              canInvoiceContract,
+            }
+          : undefined,
     });
     if (!res.ok) {
       setError(res.error);
@@ -323,6 +436,16 @@ export function PosSalesView({
     onUpdateState(res.state);
     setCart([]);
     setTenderedCash('');
+    setDiscountInput('');
+    if (invoiceType === 'medical_contract') {
+      setBeneficiaryCode('');
+      setBeneficiaryName('');
+      setPrescriptionNo('');
+      setRelationship('');
+      setOverrideEnabled(false);
+      setOverridePatientPct('');
+      setOverrideReason('');
+    }
     setLastReceipt(res.invoice);
   };
 
@@ -491,6 +614,168 @@ export function PosSalesView({
           )}
 
           <div className="space-y-3 pt-3 border-t border-[var(--border-hairline)]">
+            {/* Invoice Type Toggle */}
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setInvoiceType('cash');
+                  setError(null);
+                }}
+                className={`h-8 rounded font-semibold cursor-pointer ${
+                  invoiceType === 'cash'
+                    ? 'bg-[var(--surface)] text-[var(--accent)]'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                {isAr ? 'فاتورة نقدية' : 'Cash Invoice'}
+              </button>
+              <button
+                type="button"
+                disabled={!canInvoiceContract || activeInstitutions.length === 0}
+                onClick={() => {
+                  setInvoiceType('medical_contract');
+                  if (!selectedInstId && activeInstitutions[0]) setSelectedInstId(activeInstitutions[0].id);
+                  setError(null);
+                }}
+                className={`h-8 rounded font-semibold cursor-pointer disabled:opacity-40 ${
+                  invoiceType === 'medical_contract'
+                    ? 'bg-[var(--surface)] text-[var(--accent)]'
+                    : 'text-[var(--text-secondary)]'
+                }`}
+              >
+                {isAr ? 'فاتورة تعاقد طبي' : 'Medical Contract'}
+              </button>
+            </div>
+
+            {/* Dynamic Medical Contract Fields */}
+            {invoiceType === 'medical_contract' && selectedInst && (
+              <div className="rounded-md border border-[var(--accent)]/35 bg-[var(--accent-soft)]/40 p-3 space-y-2.5 text-xs">
+                <label className="block space-y-1">
+                  <span className="font-semibold text-[var(--text-primary)]">{isAr ? 'المؤسسة المتعاقدة' : 'Contracted Institution'}</span>
+                  <select
+                    value={selectedInst.id}
+                    onChange={(e) => {
+                      setSelectedInstId(e.target.value);
+                      setRelationship('');
+                      setError(null);
+                    }}
+                    className="w-full h-9 px-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface)]"
+                  >
+                    {activeInstitutions.map((inst) => (
+                      <option key={inst.id} value={inst.id}>
+                        {isAr ? inst.nameAr : inst.nameEn}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label className="space-y-1">
+                    <span className="text-[var(--text-secondary)]">
+                      {isAr ? 'رقم / رمز المستفيد' : 'Beneficiary Code'}{selectedInst.requiresBeneficiaryCode ? ' *' : ''}
+                    </span>
+                    <input
+                      value={beneficiaryCode}
+                      onChange={(e) => setBeneficiaryCode(e.target.value)}
+                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
+                      dir="ltr"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-[var(--text-secondary)]">
+                      {isAr ? 'اسم المستفيد' : 'Beneficiary Name'}{selectedInst.requiresBeneficiaryName ? ' *' : ''}
+                    </span>
+                    <input
+                      value={beneficiaryName}
+                      onChange={(e) => setBeneficiaryName(e.target.value)}
+                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
+                    />
+                  </label>
+                </div>
+
+                {/* Relationship field appears ONLY when configured by the selected institution (e.g., Sudanese Customs Forces) */}
+                {selectedInst.requiresRelationship && (
+                  <label className="block space-y-1">
+                    <span className="font-semibold text-[var(--text-primary)]">{isAr ? 'صلة القرابة *' : 'Relationship *'}</span>
+                    <select
+                      value={relationship}
+                      onChange={(e) => setRelationship(e.target.value as 'same_person' | 'first_degree_relative' | '')}
+                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
+                    >
+                      <option value="">{isAr ? 'اختر صلة القرابة...' : 'Select relationship...'}</option>
+                      <option value="same_person">{isAr ? 'نفس الشخص (الموظف)' : 'Same Person (Employee)'}</option>
+                      <option value="first_degree_relative">{isAr ? 'قريب درجة أولى' : 'First-Degree Relative'}</option>
+                    </select>
+                  </label>
+                )}
+
+                {!selectedInst.requiresRelationship && selectedInst.requiresBeneficiaryType && (
+                  <label className="block space-y-1">
+                    <span className="text-[var(--text-secondary)]">{isAr ? 'نوع المستفيد *' : 'Beneficiary Type *'}</span>
+                    <select
+                      value={beneficiaryType}
+                      onChange={(e) => setBeneficiaryType(e.target.value as BeneficiaryType)}
+                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
+                    >
+                      <option value="employee">{isAr ? 'موظف' : 'Employee'}</option>
+                      <option value="relative_first_degree">{isAr ? 'قريب درجة أولى' : 'First-Degree Relative'}</option>
+                    </select>
+                  </label>
+                )}
+
+                {selectedInst.requiresPrescriptionNo && (
+                  <label className="block space-y-1">
+                    <span className="text-[var(--text-secondary)]">{isAr ? 'رقم الوصفة الطبية *' : 'Prescription Number *'}</span>
+                    <input
+                      value={prescriptionNo}
+                      onChange={(e) => setPrescriptionNo(e.target.value)}
+                      placeholder="RX-2026-..."
+                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
+                      dir="ltr"
+                    />
+                  </label>
+                )}
+
+                {applicableRule && (
+                  <div className="text-[11px] font-mono text-[var(--text-secondary)] flex flex-wrap justify-between gap-1 pt-1 border-t border-[var(--border-hairline)]" dir="ltr">
+                    <span>Rule v{applicableRule.version}: Pt {formatBpsPercent(applicableRule.patientRateBps)} / Inst {formatBpsPercent(applicableRule.institutionRateBps)}</span>
+                    <span>Cap: {applicableRule.coverageLimitMinor === null ? 'Unlimited' : formatMoneyMinor(applicableRule.coverageLimitMinor)}</span>
+                  </div>
+                )}
+
+                {canOverrideContract && (
+                  <div className="pt-1 border-t border-[var(--border-hairline)] space-y-1.5">
+                    <label className="flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-[#D97706]">
+                      <input type="checkbox" checked={overrideEnabled} onChange={(e) => setOverrideEnabled(e.target.checked)} />
+                      <span>{isAr ? 'تجاوز يدوي لنسبة التحمل (صلاحية خاصة)' : 'Authorized Percentage Override'}</span>
+                    </label>
+                    {overrideEnabled && (
+                      <div className="grid grid-cols-3 gap-2">
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.01"
+                          value={overridePatientPct}
+                          onChange={(e) => setOverridePatientPct(e.target.value)}
+                          placeholder={isAr ? 'المريض %' : 'Pt %'}
+                          className="h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
+                          dir="ltr"
+                        />
+                        <input
+                          value={overrideReason}
+                          onChange={(e) => setOverrideReason(e.target.value)}
+                          placeholder={isAr ? 'سبب التجاوز (إلزامي)' : 'Override reason'}
+                          className="col-span-2 h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
             <select
               value={customerId}
               onChange={(e) => setCustomerId(e.target.value)}
@@ -519,21 +804,54 @@ export function PosSalesView({
               ))}
             </div>
 
-            <div className="flex items-baseline justify-between pt-2">
-              <span className="text-sm font-semibold">{isAr ? 'الإجمالي' : 'Total'}</span>
-              <span className="text-xl font-bold font-mono tabular-nums text-[var(--accent)]" dir="ltr">
-                {formatMoneyMinor(cartTotalMinor)}
-              </span>
-            </div>
+            {invoiceType === 'medical_contract' && contractPreview && contractPreview.ok ? (
+              <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3 space-y-1.5 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">{isAr ? 'إجمالي الفاتورة' : 'Invoice Subtotal'}</span>
+                  <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.originalSubtotalMinor)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">{isAr ? 'المبلغ المغطى' : 'Covered Amount'}</span>
+                  <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.coveredAmountMinor)}</span>
+                </div>
+                {contractPreview.breakdown.excessAmountMinor > 0 && (
+                  <div className="flex justify-between text-[#D97706] font-semibold">
+                    <span>{isAr ? 'فائض نقدي فوق السقف (100% مريض)' : 'Excess Cash Above Ceiling'}</span>
+                    <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.excessAmountMinor)}</span>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="text-[var(--text-muted)]">
+                    {isAr ? 'حصة المريض التعاقدية' : 'Contractual Patient Share'} ({formatBpsPercent(contractPreview.breakdown.appliedPatientRateBps)})
+                  </span>
+                  <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.contractualPatientMinor)}</span>
+                </div>
+                <div className="flex justify-between pt-1.5 border-t border-[var(--border-hairline)] font-bold text-sm">
+                  <span>{isAr ? 'المطلوب من المريض الآن' : 'Patient Total Due'}</span>
+                  <span className="font-mono text-[var(--text-primary)]" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.patientContributionMinor)}</span>
+                </div>
+                <div className="flex justify-between font-bold text-[var(--accent)]">
+                  <span>{isAr ? 'حصة المؤسسة (مطالبة GL 1120)' : 'Institution Receivable (GL 1120)'}</span>
+                  <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.institutionContributionMinor)}</span>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-baseline justify-between pt-2">
+                <span className="text-sm font-semibold">{isAr ? 'الإجمالي' : 'Total'}</span>
+                <span className="text-xl font-bold font-mono tabular-nums text-[var(--accent)]" dir="ltr">
+                  {formatMoneyMinor(cartTotalMinor)}
+                </span>
+              </div>
+            )}
 
-            {paymentMethod === 'cash' && cartTotalMinor > 0 && (() => {
+            {paymentMethod === 'cash' && patientDueMinor > 0 && (() => {
               const tenderedMinor = Math.round((Number(tenderedCash) || 0) * 100);
-              const changeMinor = tenderedMinor - cartTotalMinor;
+              const changeMinor = tenderedMinor - patientDueMinor;
               const quickSteps = [
-                cartTotalMinor,
-                Math.ceil(cartTotalMinor / 100000) * 100000,
-                Math.ceil(cartTotalMinor / 500000) * 500000,
-              ].filter((v, i, arr) => v >= cartTotalMinor && arr.indexOf(v) === i);
+                patientDueMinor,
+                Math.ceil(patientDueMinor / 100000) * 100000,
+                Math.ceil(patientDueMinor / 500000) * 500000,
+              ].filter((v, i, arr) => v >= patientDueMinor && arr.indexOf(v) === i);
               return (
                 <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
@@ -544,7 +862,7 @@ export function PosSalesView({
                       min="0"
                       value={tenderedCash}
                       onChange={(e) => setTenderedCash(e.target.value)}
-                      placeholder={(cartTotalMinor / 100).toFixed(2)}
+                      placeholder={(patientDueMinor / 100).toFixed(2)}
                       className="h-7 w-28 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono text-end"
                       dir="ltr"
                     />
@@ -726,9 +1044,30 @@ export function PosSalesView({
                 </div>
               ))}
             </div>
-            <div className="border-t border-[var(--border-hairline)] pt-3 flex justify-between font-bold text-sm">
-              <span>{isAr ? 'الإجمالي' : 'Total'}</span>
-              <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(lastReceipt.totalMinor)}</span>
+            <div className="border-t border-[var(--border-hairline)] pt-3 space-y-1.5 text-xs">
+              <div className="flex justify-between font-bold text-sm">
+                <span>{isAr ? 'الإجمالي' : 'Total'}</span>
+                <span className="font-mono tabular-nums" dir="ltr">{formatMoneyMinor(lastReceipt.totalMinor)}</span>
+              </div>
+              {lastReceipt.contractSnapshot && (
+                <div className="rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 space-y-1 mt-2">
+                  <div className="font-semibold text-[var(--accent)]">
+                    {isAr ? lastReceipt.contractSnapshot.institutionNameAr : lastReceipt.contractSnapshot.institutionNameEn} (v{lastReceipt.contractSnapshot.ruleVersion})
+                  </div>
+                  <div>{isAr ? 'المستفيد:' : 'Beneficiary:'} {lastReceipt.contractSnapshot.beneficiaryName} ({lastReceipt.contractSnapshot.beneficiaryCode})</div>
+                  {lastReceipt.contractSnapshot.prescriptionNo && (
+                    <div className="font-mono" dir="ltr">Rx: {lastReceipt.contractSnapshot.prescriptionNo}</div>
+                  )}
+                  <div className="flex justify-between">
+                    <span>{isAr ? 'مدفوع المريض:' : 'Patient Paid:'}</span>
+                    <span className="font-mono font-bold" dir="ltr">{formatMoneyMinor(lastReceipt.contractSnapshot.patientContributionMinor)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>{isAr ? 'مطالبة المؤسسة:' : 'Institution Claim:'}</span>
+                    <span className="font-mono font-bold text-[var(--accent)]" dir="ltr">{formatMoneyMinor(lastReceipt.contractSnapshot.institutionContributionMinor)}</span>
+                  </div>
+                </div>
+              )}
             </div>
             <div className="text-[11px] text-[var(--text-muted)] text-center">
               {isAr ? 'تم خصم التشغيلة بآلية FEFO وترحيل قيد مزدوج متوازن وحفظ حدث مزامنة.' : 'Batch deducted via FEFO, balanced GL journal posted, sync event queued.'}

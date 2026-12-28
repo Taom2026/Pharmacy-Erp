@@ -150,6 +150,13 @@ export const ERP_MODULES: ErpModuleDefinition[] = [
     permissions: { owner: 'Full', chain_admin: 'Full', branch_manager: 'Branch', pharmacist: 'None', cashier: 'None', accountant: 'Payroll', inventory_manager: 'None', auditor: 'Read' },
   },
   {
+    id: 'medical_claims',
+    label: { ar: 'المطالبات الطبية', en: 'Medical Claims' },
+    phase: 8,
+    iconName: 'FileCheck2',
+    permissions: { owner: 'Full', chain_admin: 'Full', branch_manager: 'Branch', pharmacist: 'None', cashier: 'None', accountant: 'Full', inventory_manager: 'None', auditor: 'Read' },
+  },
+  {
     id: 'reports',
     label: { ar: 'التقارير', en: 'Reports' },
     phase: 9,

@@ -87,6 +87,18 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   { id: 'settings.roles', group: 'settings', groupLabelAr: 'الإعدادات والأمان', groupLabelEn: 'Settings & Security', labelAr: 'إدارة الأدوار والصلاحيات', labelEn: 'Manage roles & permissions' },
   { id: 'settings.modules', group: 'settings', groupLabelAr: 'الإعدادات والأمان', groupLabelEn: 'Settings & Security', labelAr: 'تفعيل الوحدات الاختيارية', labelEn: 'Configure optional modules' },
   { id: 'security.audit_log', group: 'settings', groupLabelAr: 'الإعدادات والأمان', groupLabelEn: 'Settings & Security', labelAr: 'عرض سجل التدقيق الأمني', labelEn: 'View security audit log' },
+
+  // Medical Contracts & Institutions
+  { id: 'contracts.view', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'عرض التعاقدات والمؤسسات', labelEn: 'View contracts & institutions' },
+  { id: 'contracts.create', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'إضافة مؤسسات طبية جديدة', labelEn: 'Create contract institutions' },
+  { id: 'contracts.edit', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'تعديل بيانات المؤسسات والعقود', labelEn: 'Edit contract institutions' },
+  { id: 'contracts.manage_rules', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'إدارة نسب وسقوف التغطية وإصداراتها', labelEn: 'Manage contract rules & versions' },
+  { id: 'contracts.invoice', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'إصدار فواتير التعاقد الطبي في الكاشير', labelEn: 'Issue medical contract invoices' },
+  { id: 'contracts.override', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'تجاوز نسب التحمل يدوياً (بمبرر موثق)', labelEn: 'Override co-payment percentages' },
+  { id: 'contracts.submit_claims', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'رفع المطالبات الشهرية للمؤسسات', labelEn: 'Submit monthly claim batches' },
+  { id: 'contracts.record_payments', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'تسجيل دفعات وسداد المؤسسات والرفض', labelEn: 'Record payments & claim rejections' },
+  { id: 'contracts.view_ledger', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'عرض دفتر ذمم المؤسسات وكشوف الحساب', labelEn: 'View institution ledger & statements' },
+  { id: 'contracts.export_reports', group: 'contracts', groupLabelAr: 'التعاقدات الطبية والمطالبات', groupLabelEn: 'Medical Contracts & Claims', labelAr: 'تصدير تقارير وكشوف المطالبات', labelEn: 'Export claim reports & statements' },
 ];
 
 export const ALL_PERMISSIONS: PermissionId[] = PERMISSION_CATALOG.map((p) => p.id);
@@ -106,6 +118,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
     'cashboxes.view', 'cashboxes.transact', 'cashboxes.settle',
     'employees.view',
     'reports.view', 'reports.export',
+    'contracts.view', 'contracts.invoice', 'contracts.submit_claims', 'contracts.view_ledger', 'contracts.export_reports',
   ],
   pharmacist: [
     'dashboard.view',
@@ -115,6 +128,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
     'customers.view', 'customers.create',
     'prescriptions.view', 'prescriptions.dispense',
     'cashboxes.view', 'cashboxes.transact',
+    'contracts.view', 'contracts.invoice',
   ],
   cashier: [
     'dashboard.view',
@@ -122,6 +136,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
     'sales.pos_access', 'sales.create',
     'customers.view', 'customers.create',
     'cashboxes.view', 'cashboxes.transact',
+    'contracts.view', 'contracts.invoice',
   ],
   accountant: [
     'dashboard.view',
@@ -134,6 +149,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
     'cashboxes.view', 'cashboxes.transact', 'cashboxes.settle',
     'banks.view', 'banks.transact', 'banks.settle',
     'reports.view', 'reports.export', 'reports.view_financial',
+    'contracts.view', 'contracts.submit_claims', 'contracts.record_payments', 'contracts.view_ledger', 'contracts.export_reports',
   ],
   inventory_manager: [
     'dashboard.view',
@@ -155,6 +171,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
     'employees.view',
     'reports.view', 'reports.export', 'reports.view_financial',
     'security.audit_log',
+    'contracts.view', 'contracts.view_ledger', 'contracts.export_reports',
   ],
 };
 
@@ -228,6 +245,13 @@ export function canAccessModule(
       return permissions.has('banks.view');
     case 'employees':
       return permissions.has('employees.view') || permissions.has('employees.manage');
+    case 'medical_claims':
+      return (
+        permissions.has('contracts.view_ledger') ||
+        permissions.has('contracts.submit_claims') ||
+        permissions.has('contracts.record_payments') ||
+        permissions.has('contracts.export_reports')
+      );
     case 'reports':
       return permissions.has('reports.view') || permissions.has('reports.view_financial');
     case 'settings':
@@ -236,7 +260,9 @@ export function canAccessModule(
         permissions.has('settings.users') ||
         permissions.has('settings.roles') ||
         permissions.has('settings.modules') ||
-        permissions.has('security.audit_log')
+        permissions.has('security.audit_log') ||
+        permissions.has('contracts.view') ||
+        permissions.has('contracts.manage_rules')
       );
     default:
       return false;

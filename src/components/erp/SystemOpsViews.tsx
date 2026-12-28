@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Activity, Download, GitBranch, HardDrive, Keyboard, Lock, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload, Users } from 'lucide-react';
+import { Activity, Download, FileCheck2, GitBranch, HardDrive, Keyboard, Lock, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload, Users } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
 import { CloudUpdatesCard } from './CloudUpdatesCard';
+import { MedicalContractsSettingsPanel } from './MedicalContractsSettingsPanel';
 import { UserManagementPanel } from './UserManagementPanel';
 import { StoredAdminAccount } from '../../store/adminAuthStore';
 import { PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../../store/brandingStore';
@@ -788,8 +789,9 @@ export function SettingsView({
   const canToggleModules = isSystemAdmin || permissions.has('settings.modules');
   const canManageUsers = isSystemAdmin || permissions.has('settings.users') || permissions.has('settings.roles');
   const canViewAudit = canAccessAuditLog(permissions, isSystemAdmin);
+  const canViewContracts = isSystemAdmin || permissions.has('contracts.view') || permissions.has('contracts.manage_rules');
 
-  const [section, setSection] = useState<'general' | 'users' | 'security'>('general');
+  const [section, setSection] = useState<'general' | 'contracts' | 'users' | 'security'>('general');
   const [branchModeBusy, setBranchModeBusy] = useState(false);
   const [branchModeMsg, setBranchModeMsg] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -876,6 +878,20 @@ export function SettingsView({
           <GitBranch className="w-3.5 h-3.5" />
           <span>{isAr ? 'الإعدادات العامة والوحدات' : 'General & Features'}</span>
         </button>
+        {canViewContracts && (
+          <button
+            type="button"
+            onClick={() => setSection('contracts')}
+            className={`h-9 px-3.5 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+              section === 'contracts'
+                ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <FileCheck2 className="w-3.5 h-3.5" />
+            <span>{isAr ? 'التعاقدات الطبية' : 'Medical Contracts'}</span>
+          </button>
+        )}
         {canManageUsers && (
           <button
             type="button"
@@ -905,6 +921,20 @@ export function SettingsView({
           </button>
         )}
       </div>
+
+      {/* MEDICAL CONTRACTS TAB */}
+      {section === 'contracts' && canViewContracts && (
+        <MedicalContractsSettingsPanel
+          state={state}
+          language={language}
+          orgId={orgId}
+          branchId={branchId}
+          actor={actor}
+          isSystemAdmin={isSystemAdmin}
+          permissions={permissions}
+          onUpdateState={onUpdateState}
+        />
+      )}
 
       {/* USERS & PERMISSIONS TAB */}
       {section === 'users' && canManageUsers && (

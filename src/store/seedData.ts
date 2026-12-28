@@ -1,9 +1,15 @@
 import { ErpState } from '../types/erp';
+import {
+  buildMedicalReceivableAccount,
+  createDefaultMedicalContractsForOrg,
+} from './medicalContractsSeed';
 
-export const ERP_SCHEMA_VERSION = 2;
+export const ERP_SCHEMA_VERSION = 3;
 
 export function createInitialErpState(): ErpState {
   const now = '2026-12-24T08:00:00.000Z';
+  const nileContracts = createDefaultMedicalContractsForOrg('org-nile', 'system-seed', now);
+  const redseaContracts = createDefaultMedicalContractsForOrg('org-redsea', 'system-seed', now);
 
   return {
     schemaVersion: ERP_SCHEMA_VERSION,
@@ -465,6 +471,7 @@ export function createInitialErpState(): ErpState {
       { id: 'acc-1010', orgId: 'org-nile', code: '1010', nameAr: 'الصندوق النقدي — الفرع', nameEn: 'Cashbox — Branch', type: 'asset' },
       { id: 'acc-1020', orgId: 'org-nile', code: '1020', nameAr: 'البنك (حساب جاري SDG)', nameEn: 'Bank Account (SDG)', type: 'asset' },
       { id: 'acc-1100', orgId: 'org-nile', code: '1100', nameAr: 'العملاء (المدينون)', nameEn: 'Accounts Receivable', type: 'asset' },
+      buildMedicalReceivableAccount('org-nile', 'nile'),
       { id: 'acc-1200', orgId: 'org-nile', code: '1200', nameAr: 'مخزون الأدوية', nameEn: 'Medicine Inventory', type: 'asset' },
       { id: 'acc-2010', orgId: 'org-nile', code: '2010', nameAr: 'الموردون (الدائنون)', nameEn: 'Accounts Payable', type: 'liability' },
       { id: 'acc-3010', orgId: 'org-nile', code: '3010', nameAr: 'رأس المال', nameEn: 'Owner Equity / Capital', type: 'equity' },
@@ -475,6 +482,7 @@ export function createInitialErpState(): ErpState {
       { id: 'acc-r-1010', orgId: 'org-redsea', code: '1010', nameAr: 'الصندوق النقدي', nameEn: 'Cashbox', type: 'asset' },
       { id: 'acc-r-1020', orgId: 'org-redsea', code: '1020', nameAr: 'البنك (SDG)', nameEn: 'Bank Account (SDG)', type: 'asset' },
       { id: 'acc-r-1100', orgId: 'org-redsea', code: '1100', nameAr: 'العملاء (المدينون)', nameEn: 'Accounts Receivable', type: 'asset' },
+      buildMedicalReceivableAccount('org-redsea', 'r'),
       { id: 'acc-r-1200', orgId: 'org-redsea', code: '1200', nameAr: 'مخزون الأدوية', nameEn: 'Medicine Inventory', type: 'asset' },
       { id: 'acc-r-2010', orgId: 'org-redsea', code: '2010', nameAr: 'الموردون (الدائنون)', nameEn: 'Accounts Payable', type: 'liability' },
       { id: 'acc-r-3010', orgId: 'org-redsea', code: '3010', nameAr: 'رأس المال', nameEn: 'Capital', type: 'equity' },
@@ -577,9 +585,15 @@ export function createInitialErpState(): ErpState {
       },
     ],
     outbox: [],
+    medicalInstitutions: [...nileContracts.institutions, ...redseaContracts.institutions],
+    medicalContractRules: [...nileContracts.rules, ...redseaContracts.rules],
+    medicalClaims: [],
+    medicalClaimSubmissions: [],
+    medicalClaimPayments: [],
     lastSyncAt: null,
     receiptSeq: 1,
     journalSeq: 2,
     purchaseSeq: 1,
+    claimSeq: 1,
   };
 }

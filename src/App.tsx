@@ -33,6 +33,7 @@ import {
   PurchasingView,
   SuppliersView,
 } from './components/erp/FinanceAdminViews';
+import { MedicalClaimsView } from './components/erp/MedicalClaimsView';
 import {
   ReportsView,
   SettingsView,
@@ -561,6 +562,8 @@ export default function App() {
     branchId: activeBranch.id,
     actor: session.username,
     roleId: session.roleId,
+    permissions: effectivePermissions,
+    isSystemAdmin: session.isSystemAdmin,
     onUpdateState: handleUpdateState,
     onNavigate: (mod: ErpModuleId) => {
       if (authorizedModules.some((m) => m.id === mod)) {
@@ -649,6 +652,18 @@ export default function App() {
                 {effectiveModule === 'cashboxes' && <CashboxesView {...sharedProps} />}
                 {effectiveModule === 'banks' && <BanksView {...sharedProps} />}
                 {effectiveModule === 'employees' && <EmployeesView {...sharedProps} />}
+                {effectiveModule === 'medical_claims' && (
+                  <MedicalClaimsView
+                    state={erpState}
+                    language={language}
+                    orgId={org.id}
+                    branchId={activeBranch.id}
+                    actor={session.username}
+                    isSystemAdmin={session.isSystemAdmin}
+                    permissions={effectivePermissions}
+                    onUpdateState={handleUpdateState}
+                  />
+                )}
                 {effectiveModule === 'reports' && (
                   <ReportsView state={erpState} language={language} orgId={org.id} />
                 )}
