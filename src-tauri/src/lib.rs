@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod commands;
 pub mod db;
 pub mod hardware;
@@ -61,6 +62,11 @@ pub fn run() {
             licensing::commands::license_activate_key,
             licensing::commands::license_import_revocation_list,
             licensing::commands::license_check_online_revocation,
+            auth::auth_ensure_initial_admin,
+            auth::auth_get_primary_status,
+            auth::auth_login,
+            auth::auth_complete_initial_setup,
+            auth::auth_update_admin_credentials,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running Pharmacy Chain ERP desktop shell");

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import {
   isNativeTauriRuntime,
+  nativeAuthEnsureInitialAdmin,
+  nativeAuthGetPrimaryStatus,
   nativeLicenseGetStatus,
   nativeWindowClose,
   nativeWindowMinimize,
@@ -13,7 +15,6 @@ import { DesktopHeader, HeaderAlertItem } from './components/DesktopHeader';
 import { DesktopSidebar } from './components/DesktopSidebar';
 import { DesktopStatusBar } from './components/DesktopStatusBar';
 import { DownloadPortalPage } from './components/DownloadPortalPage';
-import { FirstRunSetupScreen } from './components/FirstRunSetupScreen';
 import { ForcePasswordChangeScreen } from './components/ForcePasswordChangeScreen';
 import { LoginScreen } from './components/LoginScreen';
 import { PharmacyEmblem, TitleBar } from './components/TitleBar';
@@ -46,9 +47,9 @@ import { ArchitectureView, DatabaseView, InspectionView } from './components/vie
 import { ERP_MODULES } from './data/architectureData';
 import { translations } from './data/translations';
 import {
-  isAdminInitialized,
+  ensureInitialSystemAdmin,
+  isInitialAdminSetupRequired,
   loadAllSystemAdmins,
-  StoredAdminAccount,
 } from './store/adminAuthStore';
 import {
   applyBrandingAccent,
@@ -91,6 +92,7 @@ interface Session {
   roleId: RoleId;
   isSystemAdmin: boolean;
   mustChangePassword?: boolean;
+  initialSetupCompleted?: boolean;
 }
 
 export default function App() {
@@ -130,7 +132,6 @@ export default function App() {
   });
   const [licenseStatus, setLicenseStatus] = useState<LicenseStatusDto | null>(null);
   const [licenseChecking, setLicenseChecking] = useState<boolean>(isDesktopRuntime);
-  const [adminConfigured, setAdminConfigured] = useState<boolean>(() => isAdminInitialized());
   const [erpState, setErpState] = useState<ErpState>(() => loadErpState());
   const [session, setSession] = useState<Session | null>(() => {
     if (!isDesktopRuntime && import.meta.env.DEV) {
@@ -145,6 +146,7 @@ export default function App() {
         roleId: 'owner',
         isSystemAdmin: true,
         mustChangePassword: false,
+        initialSetupCompleted: true,
       };
     }
     if (!isDesktopRuntime) return null;
@@ -154,6 +156,9 @@ export default function App() {
       const parsed = JSON.parse(saved) as Partial<Session>;
       if (!parsed.userId || !parsed.username || !parsed.orgId || !parsed.roleId) return null;
       const matchesAdmin = loadAllSystemAdmins().some((a) => a.id === parsed.userId);
+      const isSysAdm = typeof parsed.isSystemAdmin === 'boolean' ? parsed.isSystemAdmin : matchesAdmin;
+      const setupStillRequired =
+        isSysAdm && (parsed.initialSetupCompleted === false || isInitialAdminSetupRequired(parsed.userId));
       return {
         orgId: parsed.orgId,
         branchId: parsed.branchId || 'br-krt-01',
@@ -161,8 +166,12 @@ export default function App() {
         username: parsed.username,
         fullName: parsed.fullName || parsed.username,
         roleId: parsed.roleId,
-        isSystemAdmin: typeof parsed.isSystemAdmin === 'boolean' ? parsed.isSystemAdmin : matchesAdmin,
-        mustChangePassword: Boolean(parsed.mustChangePassword),
+        isSystemAdmin: isSysAdm,
+        mustChangePassword: Boolean(parsed.mustChangePassword) || setupStillRequired,
+        initialSetupCompleted:
+          typeof parsed.initialSetupCompleted === 'boolean'
+            ? parsed.initialSetupCompleted && !setupStillRequired
+            : !setupStillRequired,
       };
     } catch {
       return null;
@@ -207,9 +216,9 @@ export default function App() {
     saveBranding(next);
   };
 
-  const refreshLicenseStatus = async () => {
+  const refreshLicenseStatus = async (options?: { silent?: boolean }) => {
     if (!isDesktopRuntime) return;
-    setLicenseChecking(true);
+    if (!options?.silent) setLicenseChecking(true);
     try {
       const res = await nativeLicenseGetStatus();
       if (res.ok) {
@@ -237,13 +246,17 @@ export default function App() {
         });
       }
     } finally {
-      setLicenseChecking(false);
+      if (!options?.silent) setLicenseChecking(false);
     }
   };
 
   useEffect(() => {
     if (!isDesktopRuntime) return;
     void refreshLicenseStatus();
+    const initialOrgId = erpState.organizations[0]?.id ?? 'org-nile';
+    const initialBranchId = resolveDefaultLocationId(erpState, initialOrgId) || 'br-krt-01';
+    ensureInitialSystemAdmin({ orgId: initialOrgId, branchId: initialBranchId });
+    void nativeAuthEnsureInitialAdmin(initialOrgId);
   }, [isDesktopRuntime]);
 
   useEffect(() => {
@@ -305,28 +318,6 @@ export default function App() {
     saveErpState(next);
   };
 
-  const handleSetupComplete = async ({
-    account,
-    updatedBranding,
-  }: {
-    account: StoredAdminAccount;
-    updatedBranding: PharmacyBranding;
-  }) => {
-    // Keep System Administrator decoupled from ordinary employee records.
-    const audited = await appendSecurityAuditEvent(erpState, {
-      orgId: account.orgId,
-      branchId: account.branchId,
-      actor: account.username,
-      action: 'SYSTEM_ADMIN_PROVISIONED',
-      resourceType: 'system_admin',
-      resourceId: account.id,
-      summary: `Initial System Administrator "${account.username}" provisioned with one-time temporary password`,
-    });
-    handleUpdateState(audited);
-    handleUpdateBranding(updatedBranding);
-    setAdminConfigured(true);
-  };
-
   const handleLogin = (newSession: Session) => {
     setSession(newSession);
     setActiveModule('dashboard');
@@ -385,6 +376,24 @@ export default function App() {
       return;
     }
     if (session.isSystemAdmin) {
+      if (isDesktopRuntime) {
+        let cancelled = false;
+        void (async () => {
+          const statusRes = await nativeAuthGetPrimaryStatus();
+          if (cancelled || !statusRes.ok) return;
+          const st = statusRes.data;
+          if (st.initialized && (!st.initialSetupCompleted || st.mustChangePassword) && session.initialSetupCompleted !== false) {
+            setSession((prev) =>
+              prev && prev.userId === session.userId
+                ? { ...prev, mustChangePassword: true, initialSetupCompleted: false }
+                : prev,
+            );
+          }
+        })();
+        return () => {
+          cancelled = true;
+        };
+      }
       const adm = loadAllSystemAdmins().find((a) => a.id === session.userId);
       if (!adm || !adm.isActive) {
         setSession(null);
@@ -407,7 +416,7 @@ export default function App() {
         // Ignore storage errors
       }
     }
-  }, [session, erpState.employees]);
+  }, [session, erpState.employees, isDesktopRuntime]);
 
   const handleMinimize = async () => {
     const handled = await nativeWindowMinimize();
@@ -507,21 +516,6 @@ export default function App() {
     );
   }
 
-  // First launch inside the Windows Desktop app auto-provisions the System Administrator with a one-time temp password.
-  if (!isDevPreview && !adminConfigured) {
-    const initialOrg = erpState.organizations[0];
-    const defaultLocId = resolveDefaultLocationId(erpState, initialOrg?.id);
-    return (
-      <FirstRunSetupScreen
-        language={language}
-        branding={branding}
-        initialOrg={initialOrg}
-        initialBranchId={defaultLocId}
-        onSetupComplete={(payload) => void handleSetupComplete(payload)}
-      />
-    );
-  }
-
   if (!session) {
     return (
       <LoginScreen
@@ -534,15 +528,23 @@ export default function App() {
     );
   }
 
-  // Enforce mandatory password rotation before granting access to the workspace.
-  if (session.mustChangePassword) {
+  // Enforce mandatory initial administrator account setup (or forced password rotation)
+  // before granting access to the dashboard, POS, inventory, accounting, or any other module.
+  const needsAdminInitialSetup =
+    session.isSystemAdmin &&
+    session.userId !== 'dev-preview-owner' &&
+    (session.initialSetupCompleted === false ||
+      (!isDesktopRuntime && isInitialAdminSetupRequired(session.userId)));
+  if (session.mustChangePassword || needsAdminInitialSetup) {
     return (
       <ForcePasswordChangeScreen
         language={language}
         isSystemAdmin={session.isSystemAdmin}
+        isInitialSetup={needsAdminInitialSetup}
         adminId={session.isSystemAdmin ? session.userId : undefined}
         currentUsername={session.username}
         currentFullName={session.fullName}
+        existingEmployeeUsernames={erpState.employees.map((e) => e.username)}
         onCancelLogout={handleLogout}
         onComplete={async ({ username, fullName, newPassword }) => {
           let nextState = erpState;
@@ -561,10 +563,12 @@ export default function App() {
             orgId: session.orgId,
             branchId: session.branchId,
             actor: username,
-            action: 'PASSWORD_CHANGED',
+            action: needsAdminInitialSetup ? 'INITIAL_ADMIN_SETUP_COMPLETED' : 'PASSWORD_CHANGED',
             resourceType: session.isSystemAdmin ? 'system_admin' : 'employee',
             resourceId: session.userId,
-            summary: `User "${username}" completed mandatory temporary password change`,
+            summary: needsAdminInitialSetup
+              ? `Primary administrator completed initial account setup (new username: "${username}")`
+              : `User "${username}" completed mandatory temporary password change`,
           });
           handleUpdateState(nextState);
           const nextSession: Session = {
@@ -572,6 +576,7 @@ export default function App() {
             username,
             fullName,
             mustChangePassword: false,
+            initialSetupCompleted: true,
           };
           handleLogin(nextSession);
         }}

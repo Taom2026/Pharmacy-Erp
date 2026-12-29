@@ -1,14 +1,24 @@
 // Separate System Administrator Account Store (decoupled from ordinary employee records).
 // Uses Web Crypto PBKDF2-SHA256 with a random 16-byte salt and 120,000 iterations.
-// Automatically provisions a default "admin" account on first launch with a unique
-// cryptographically random temporary password (never hardcoded) and enforces password
-// change on first login.
+// On first install, idempotently initializes the primary "admin" account using a
+// precomputed salted PBKDF2-HMAC-SHA256 hash (no plaintext password stored anywhere)
+// and enforces changing BOTH default username and password before accessing the system.
 
 export const ADMIN_AUTH_STORAGE_KEY = 'pharmacy_erp_admin_auth_v1';
 export const SYSTEM_ADMINS_STORAGE_KEY = 'pharmacy_erp_system_admins_v2';
+export const LOGIN_RATE_LIMIT_KEY = 'pharmacy_erp_login_rate_limit_v1';
+
+// Precomputed PBKDF2-HMAC-SHA256 verifier for initial first-launch login (matches Rust auth module).
+// Plaintext password is NEVER stored in source code, frontend config, logs, or SQLite.
+const INITIAL_ADMIN_SALT_HEX = 'e924ba3ef896333e23bfc0a0b2681318';
+const INITIAL_ADMIN_HASH_HEX = '41c211e7d1d4f402e1cbf0f717ccda9fc51c9f0cc71b74acf33af2a887675368';
+
 const PBKDF2_ITERATIONS = 120_000;
 const SALT_BYTES = 16;
 const DERIVED_KEY_BITS = 256;
+const MAX_LOGIN_ATTEMPTS = 5;
+const BASE_LOGIN_LOCK_MS = 30_000;
+const MAX_LOGIN_LOCK_MS = 15 * 60_000;
 
 export const USERNAME_REGEX = /^[a-z0-9][a-z0-9._-]{2,31}$/;
 
@@ -28,9 +38,74 @@ export interface StoredAdminAccount {
   isPrimary: boolean;
   isActive: boolean;
   mustChangePassword: boolean;
+  initialSetupCompleted: boolean;
+  setupCompletedAt: string | null;
   createdAt: string;
   updatedAt: string;
   lastLoginAt: string | null;
+}
+
+export interface LoginRateLimitState {
+  failedAttempts: number;
+  lockedUntilMs: number;
+}
+
+export function getLoginLockStatus(nowMs: number = Date.now()): {
+  locked: boolean;
+  retryAfterSecs: number;
+  failedAttempts: number;
+} {
+  try {
+    const raw = localStorage.getItem(LOGIN_RATE_LIMIT_KEY);
+    if (!raw) return { locked: false, retryAfterSecs: 0, failedAttempts: 0 };
+    const parsed = JSON.parse(raw) as Partial<LoginRateLimitState>;
+    const failedAttempts = typeof parsed.failedAttempts === 'number' && parsed.failedAttempts > 0 ? Math.floor(parsed.failedAttempts) : 0;
+    const lockedUntilMs = typeof parsed.lockedUntilMs === 'number' ? parsed.lockedUntilMs : 0;
+    if (lockedUntilMs > nowMs) {
+      return {
+        locked: true,
+        retryAfterSecs: Math.ceil((lockedUntilMs - nowMs) / 1000),
+        failedAttempts,
+      };
+    }
+    return { locked: false, retryAfterSecs: 0, failedAttempts };
+  } catch {
+    return { locked: false, retryAfterSecs: 0, failedAttempts: 0 };
+  }
+}
+
+export function recordLoginFailure(nowMs: number = Date.now()): {
+  locked: boolean;
+  retryAfterSecs: number;
+  failedAttempts: number;
+} {
+  const current = getLoginLockStatus(nowMs);
+  const nextAttempts = current.failedAttempts + 1;
+  let lockedUntilMs = 0;
+  if (nextAttempts >= MAX_LOGIN_ATTEMPTS) {
+    const step = Math.min(5, nextAttempts - MAX_LOGIN_ATTEMPTS);
+    const waitMs = Math.min(MAX_LOGIN_LOCK_MS, BASE_LOGIN_LOCK_MS * Math.pow(2, step));
+    lockedUntilMs = nowMs + waitMs;
+  }
+  const next: LoginRateLimitState = { failedAttempts: nextAttempts, lockedUntilMs };
+  try {
+    localStorage.setItem(LOGIN_RATE_LIMIT_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return {
+    locked: lockedUntilMs > nowMs,
+    retryAfterSecs: lockedUntilMs > nowMs ? Math.ceil((lockedUntilMs - nowMs) / 1000) : 0,
+    failedAttempts: nextAttempts,
+  };
+}
+
+export function resetLoginAttempts(): void {
+  try {
+    localStorage.removeItem(LOGIN_RATE_LIMIT_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -211,6 +286,19 @@ function normalizeStoredAdmin(raw: unknown): StoredAdminAccount | null {
       : typeof p.fullName === 'string' && p.fullName.trim()
         ? p.fullName.trim()
         : 'System Administrator';
+  const nowIso = new Date().toISOString();
+  const createdAt = typeof p.createdAt === 'string' ? p.createdAt : nowIso;
+  const updatedAt = typeof p.updatedAt === 'string' ? p.updatedAt : createdAt;
+  const mustChangePassword = typeof p.mustChangePassword === 'boolean' ? p.mustChangePassword : false;
+  // Backward-compatible migration: existing accounts that already rotated password stay completed.
+  const initialSetupCompleted =
+    typeof p.initialSetupCompleted === 'boolean' ? p.initialSetupCompleted : !mustChangePassword;
+  const setupCompletedAt =
+    typeof p.setupCompletedAt === 'string'
+      ? p.setupCompletedAt
+      : initialSetupCompleted
+        ? updatedAt
+        : null;
   return {
     version: 2,
     id,
@@ -225,9 +313,11 @@ function normalizeStoredAdmin(raw: unknown): StoredAdminAccount | null {
     iterations: p.iterations,
     isPrimary: typeof p.isPrimary === 'boolean' ? p.isPrimary : true,
     isActive: typeof p.isActive === 'boolean' ? p.isActive : true,
-    mustChangePassword: typeof p.mustChangePassword === 'boolean' ? p.mustChangePassword : false,
-    createdAt: typeof p.createdAt === 'string' ? p.createdAt : new Date().toISOString(),
-    updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+    mustChangePassword,
+    initialSetupCompleted,
+    setupCompletedAt,
+    createdAt,
+    updatedAt,
     lastLoginAt: typeof p.lastLoginAt === 'string' ? p.lastLoginAt : null,
   };
 }
@@ -276,6 +366,57 @@ export function isAdminInitialized(): boolean {
 }
 
 /**
+ * Idempotently provisions the initial primary System Administrator on first install.
+ * - Uses precomputed salted PBKDF2-HMAC-SHA256 hash (no plaintext stored anywhere).
+ * - Never overwrites or resets existing administrator accounts.
+ */
+export function ensureInitialSystemAdmin(defaults: {
+  orgId: string;
+  branchId: string;
+}): StoredAdminAccount {
+  const existing = loadAllSystemAdmins();
+  if (existing.length > 0) {
+    return existing.find((a) => a.isPrimary) ?? existing[0];
+  }
+  const now = new Date().toISOString();
+  const account: StoredAdminAccount = {
+    version: 2,
+    id: 'sys-admin-primary',
+    userId: 'sys-admin-primary',
+    orgId: defaults.orgId,
+    branchId: defaults.branchId,
+    username: 'admin',
+    displayName: 'مدير النظام',
+    fullName: 'مدير النظام',
+    saltHex: INITIAL_ADMIN_SALT_HEX,
+    passwordHashHex: INITIAL_ADMIN_HASH_HEX,
+    iterations: PBKDF2_ITERATIONS,
+    isPrimary: true,
+    isActive: true,
+    mustChangePassword: true,
+    initialSetupCompleted: false,
+    setupCompletedAt: null,
+    createdAt: now,
+    updatedAt: now,
+    lastLoginAt: null,
+  };
+  saveAllSystemAdmins([account]);
+  return account;
+}
+
+/**
+ * Returns true if the given System Administrator account has NOT yet completed mandatory
+ * initial setup (changing both default username and password).
+ */
+export function isInitialAdminSetupRequired(adminId: string | undefined): boolean {
+  if (!adminId) return false;
+  const admins = loadAllSystemAdmins();
+  const target = admins.find((a) => a.id === adminId);
+  if (!target) return false;
+  return !target.initialSetupCompleted || target.mustChangePassword;
+}
+
+/**
  * Automatically initializes the primary System Administrator account on first install:
  * - Default username: "admin"
  * - Unique CSPRNG temporary password returned ONLY ONCE to the setup operator
@@ -315,6 +456,8 @@ export async function provisionDefaultSystemAdmin(defaults: {
       isPrimary: true,
       isActive: true,
       mustChangePassword: true,
+      initialSetupCompleted: false,
+      setupCompletedAt: null,
       createdAt: now,
       updatedAt: now,
       lastLoginAt: null,
@@ -355,13 +498,19 @@ export async function verifyAdminCredentials(
   return { ok: true, account: updated };
 }
 
-export async function updateSystemAdminAccount(input: {
+/**
+ * Atomically validates and saves the mandatory initial administrator account setup.
+ * Requires changing BOTH the default username and password, verifying the current password,
+ * and checking uniqueness across both administrators and employees.
+ */
+export async function completeInitialAdminSetup(input: {
   adminId: string;
-  currentPassword?: string;
-  newUsername?: string;
+  currentPassword: string;
+  newUsername: string;
   newDisplayName?: string;
-  newPassword?: string;
-  requireCurrentPassword?: boolean;
+  newPassword: string;
+  confirmPassword: string;
+  existingEmployeeUsernames?: string[];
 }): Promise<
   | { ok: true; account: StoredAdminAccount }
   | { ok: false; errorAr: string; errorEn: string }
@@ -375,10 +524,155 @@ export async function updateSystemAdminAccount(input: {
       errorEn: 'System administrator account not found.',
     };
   }
+  if (!target.isActive) {
+    return {
+      ok: false,
+      errorAr: 'حساب مدير النظام غير نشط.',
+      errorEn: 'System administrator account is inactive.',
+    };
+  }
 
-  if (input.requireCurrentPassword !== false && input.newPassword) {
+  const trimmedUser = input.newUsername.trim();
+  if (!trimmedUser) {
+    return {
+      ok: false,
+      errorAr: 'يرجى إدخال اسم المستخدم الجديد.',
+      errorEn: 'Please enter a new username.',
+    };
+  }
+  const uRes = validateAdminUsername(trimmedUser);
+  if (!uRes.ok) return uRes;
+
+  if (!input.currentPassword) {
+    return {
+      ok: false,
+      errorAr: 'يرجى إدخال كلمة المرور الحالية للتحقق.',
+      errorEn: 'Please enter your current password to verify.',
+    };
+  }
+  const okCurr = await verifyPasswordPbkdf2(
+    input.currentPassword,
+    target.saltHex,
+    target.passwordHashHex,
+    target.iterations,
+  );
+  if (!okCurr) {
+    return {
+      ok: false,
+      errorAr: 'كلمة المرور الحالية غير صحيحة.',
+      errorEn: 'Current password is incorrect.',
+    };
+  }
+
+  if (uRes.username === target.username.toLowerCase() || uRes.username === 'admin') {
+    return {
+      ok: false,
+      errorAr: 'يجب تغيير اسم المستخدم الافتراضي إلى اسم مستخدم جديد مختلف.',
+      errorEn: 'You must change the default username to a new distinct username.',
+    };
+  }
+
+  const empSet = new Set((input.existingEmployeeUsernames ?? []).map((u) => u.trim().toLowerCase()));
+  if (
+    admins.some((a) => a.id !== target.id && a.username.toLowerCase() === uRes.username) ||
+    empSet.has(uRes.username)
+  ) {
+    return {
+      ok: false,
+      errorAr: 'اسم المستخدم هذا مستخدم بالفعل. اختر اسماً آخر.',
+      errorEn: 'This username is already taken. Choose another one.',
+    };
+  }
+
+  const pRes = validateAdminPassword(input.newPassword);
+  if (!pRes.ok) return pRes;
+
+  if (input.newPassword !== input.confirmPassword) {
+    return {
+      ok: false,
+      errorAr: 'تأكيد كلمة المرور الجديدة غير مطابق.',
+      errorEn: 'New password confirmation does not match.',
+    };
+  }
+
+  const isSame = await verifyPasswordPbkdf2(
+    input.newPassword,
+    target.saltHex,
+    target.passwordHashHex,
+    target.iterations,
+  );
+  if (isSame) {
+    return {
+      ok: false,
+      errorAr: 'يجب اختيار كلمة مرور جديدة مختلفة عن كلمة المرور الحالية.',
+      errorEn: 'New password must differ from the current password.',
+    };
+  }
+
+  const displayName =
+    input.newDisplayName && input.newDisplayName.trim().length >= 2
+      ? input.newDisplayName.trim().slice(0, 80)
+      : target.displayName;
+  const hashed = await hashPasswordWithRandomSalt(input.newPassword);
+  const now = new Date().toISOString();
+
+  const updated: StoredAdminAccount = {
+    ...target,
+    username: uRes.username,
+    displayName,
+    fullName: displayName,
+    saltHex: hashed.saltHex,
+    passwordHashHex: hashed.passwordHashHex,
+    iterations: hashed.iterations,
+    mustChangePassword: false,
+    initialSetupCompleted: true,
+    setupCompletedAt: now,
+    updatedAt: now,
+  };
+
+  saveAllSystemAdmins(admins.map((a) => (a.id === target.id ? updated : a)));
+  return { ok: true, account: updated };
+}
+
+export async function updateSystemAdminAccount(input: {
+  adminId: string;
+  callerIsSystemAdmin?: boolean;
+  currentPassword?: string;
+  newUsername?: string;
+  newDisplayName?: string;
+  newPassword?: string;
+  requireCurrentPassword?: boolean;
+  existingEmployeeUsernames?: string[];
+}): Promise<
+  | { ok: true; account: StoredAdminAccount }
+  | { ok: false; errorAr: string; errorEn: string }
+> {
+  if (input.callerIsSystemAdmin === false) {
+    return {
+      ok: false,
+      errorAr: 'غير مصرح لك بتعديل بيانات حساب مدير النظام.',
+      errorEn: 'Unauthorized: only a System Administrator can modify admin credentials.',
+    };
+  }
+
+  const admins = loadAllSystemAdmins();
+  const target = admins.find((a) => a.id === input.adminId);
+  if (!target) {
+    return {
+      ok: false,
+      errorAr: 'حساب مدير النظام غير موجود.',
+      errorEn: 'System administrator account not found.',
+    };
+  }
+
+  const wantsPasswordChange = Boolean(input.newPassword);
+  const trimmedNewUsername = input.newUsername?.trim().toLowerCase() ?? '';
+  const wantsUsernameChange = Boolean(trimmedNewUsername) && trimmedNewUsername !== target.username.toLowerCase();
+
+  if (input.requireCurrentPassword !== false && (wantsPasswordChange || wantsUsernameChange)) {
     const okCurr =
       typeof input.currentPassword === 'string' &&
+      input.currentPassword.length > 0 &&
       (await verifyPasswordPbkdf2(
         input.currentPassword,
         target.saltHex,
@@ -398,11 +692,15 @@ export async function updateSystemAdminAccount(input: {
   if (input.newUsername !== undefined && input.newUsername.trim() !== '') {
     const uRes = validateAdminUsername(input.newUsername);
     if (!uRes.ok) return uRes;
-    if (admins.some((a) => a.id !== target.id && a.username === uRes.username)) {
+    const empSet = new Set((input.existingEmployeeUsernames ?? []).map((u) => u.trim().toLowerCase()));
+    if (
+      admins.some((a) => a.id !== target.id && a.username.toLowerCase() === uRes.username) ||
+      (uRes.username !== target.username.toLowerCase() && empSet.has(uRes.username))
+    ) {
       return {
         ok: false,
-        errorAr: 'اسم المستخدم هذا مستخدم بالفعل لحساب مدير آخر.',
-        errorEn: 'This username is already used by another administrator.',
+        errorAr: 'اسم المستخدم هذا مستخدم بالفعل لحساب آخر.',
+        errorEn: 'This username is already used by another account.',
       };
     }
     nextUsername = uRes.username;
@@ -512,6 +810,8 @@ export async function createSecondarySystemAdmin(input: {
     isPrimary: false,
     isActive: true,
     mustChangePassword: true,
+    initialSetupCompleted: false,
+    setupCompletedAt: null,
     createdAt: now,
     updatedAt: now,
     lastLoginAt: null,
@@ -523,7 +823,15 @@ export async function createSecondarySystemAdmin(input: {
 export function setSystemAdminActive(
   adminId: string,
   isActive: boolean,
+  callerIsSystemAdmin?: boolean,
 ): { ok: true; admins: StoredAdminAccount[] } | { ok: false; errorAr: string; errorEn: string } {
+  if (callerIsSystemAdmin === false) {
+    return {
+      ok: false,
+      errorAr: 'غير مصرح لك بتعديل حالة حساب مدير النظام.',
+      errorEn: 'Unauthorized: only a System Administrator can change admin status.',
+    };
+  }
   const admins = loadAllSystemAdmins();
   const target = admins.find((a) => a.id === adminId);
   if (!target) {

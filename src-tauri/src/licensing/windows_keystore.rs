@@ -25,11 +25,23 @@ pub trait DeviceKeyProvider: Send + Sync {
 }
 
 /// Resolves the machine-scoped licensing storage directory strictly outside SQLite and backups.
+/// Prefers `%ProgramData%\TOM Pharmacy ERP\licensing` when already populated or writable,
+/// and falls back to the app data directory for non-administrator Windows accounts.
 pub fn resolve_license_dir(fallback_app_data: &std::path::Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Some(pd) = std::env::var_os("ProgramData") {
-            return PathBuf::from(pd).join("TOM Pharmacy ERP").join("licensing");
+            let candidate = PathBuf::from(pd).join("TOM Pharmacy ERP").join("licensing");
+            if candidate.join("device.license").exists() {
+                return candidate;
+            }
+            if std::fs::create_dir_all(&candidate).is_ok() {
+                let probe = candidate.join(".write_probe");
+                if std::fs::write(&probe, b"ok").is_ok() {
+                    let _ = std::fs::remove_file(&probe);
+                    return candidate;
+                }
+            }
         }
     }
     fallback_app_data.join("licensing")
@@ -84,57 +96,10 @@ mod win_impl {
         Ok(prov)
     }
 
-    fn open_or_create_machine_key(create_if_missing: bool) -> Result<(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE), String> {
-        let prov = open_provider()?;
-        let key_name = to_wide_null(CNG_KEY_NAME);
-        let mut key: NCRYPT_KEY_HANDLE = 0;
-
-        let open_status = unsafe {
-            NCryptOpenKey(
-                prov,
-                &mut key,
-                key_name.as_ptr(),
-                0,
-                NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG,
-            )
-        };
-        if open_status == 0 && key != 0 {
-            return Ok((prov, key));
-        }
-
-        if !create_if_missing || (open_status != NTE_BAD_KEYSET && open_status != NTE_NOT_FOUND) {
-            unsafe { NCryptFreeObject(prov) };
-            if open_status == NTE_PERM {
-                return Err(
-                    "Access denied opening Windows CNG machine key. Run initial activation once as Administrator."
-                        .to_string(),
-                );
-            }
-            return Err(format!("NCryptOpenKey failed: 0x{open_status:08X}"));
-        }
-
-        // Create a NEW non-exportable persisted ECDSA P-256 machine key
-        let create_status = unsafe {
-            NCryptCreatePersistedKey(
-                prov,
-                &mut key,
-                NCRYPT_ECDSA_P256_ALGORITHM,
-                key_name.as_ptr(),
-                0,
-                NCRYPT_MACHINE_KEY_FLAG,
-            )
-        };
-        if create_status != 0 || key == 0 {
-            unsafe { NCryptFreeObject(prov) };
-            if create_status == NTE_PERM {
-                return Err(
-                    "Administrator permission is required once on first launch to create the Windows device protection key."
-                        .to_string(),
-                );
-            }
-            return Err(format!("NCryptCreatePersistedKey failed: 0x{create_status:08X}"));
-        }
-
+    fn finalize_new_key(
+        prov: NCRYPT_PROV_HANDLE,
+        key: NCRYPT_KEY_HANDLE,
+    ) -> Result<(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE), String> {
         // Explicitly disable key export (0 = non-exportable private key)
         let export_policy: u32 = 0;
         let prop_status = unsafe {
@@ -164,6 +129,93 @@ mod win_impl {
         }
 
         Ok((prov, key))
+    }
+
+    fn open_or_create_machine_key(create_if_missing: bool) -> Result<(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE), String> {
+        let prov = open_provider()?;
+        let key_name = to_wide_null(CNG_KEY_NAME);
+        let mut key: NCRYPT_KEY_HANDLE = 0;
+
+        // 1. Try machine-wide key first (shared across all Windows users on this PC)
+        let open_machine = unsafe {
+            NCryptOpenKey(
+                prov,
+                &mut key,
+                key_name.as_ptr(),
+                0,
+                NCRYPT_MACHINE_KEY_FLAG | NCRYPT_SILENT_FLAG,
+            )
+        };
+        if open_machine == 0 && key != 0 {
+            return Ok((prov, key));
+        }
+
+        // 2. Fallback: open per-user persisted non-exportable CNG key (for standard non-admin accounts)
+        let mut user_key: NCRYPT_KEY_HANDLE = 0;
+        let open_user = unsafe {
+            NCryptOpenKey(
+                prov,
+                &mut user_key,
+                key_name.as_ptr(),
+                0,
+                NCRYPT_SILENT_FLAG,
+            )
+        };
+        if open_user == 0 && user_key != 0 {
+            return Ok((prov, user_key));
+        }
+
+        if !create_if_missing {
+            unsafe { NCryptFreeObject(prov) };
+            if open_machine == NTE_PERM && open_user == NTE_PERM {
+                return Err(
+                    "Access denied opening Windows CNG key. Run once as Administrator or check Windows key permissions."
+                        .to_string(),
+                );
+            }
+            return Err(format!(
+                "NCryptOpenKey failed (machine=0x{open_machine:08X}, user=0x{open_user:08X})"
+            ));
+        }
+
+        // 3. Create machine-wide non-exportable key when permitted
+        let create_machine = unsafe {
+            NCryptCreatePersistedKey(
+                prov,
+                &mut key,
+                NCRYPT_ECDSA_P256_ALGORITHM,
+                key_name.as_ptr(),
+                0,
+                NCRYPT_MACHINE_KEY_FLAG,
+            )
+        };
+        if create_machine == 0 && key != 0 {
+            return finalize_new_key(prov, key);
+        }
+
+        // 4. Fallback for standard non-admin Windows users: create per-user non-exportable CNG key.
+        // Still non-exportable in Windows CNG and still sealed with DPAPI CRYPTPROTECT_LOCAL_MACHINE.
+        if create_machine == NTE_PERM {
+            let mut new_user_key: NCRYPT_KEY_HANDLE = 0;
+            let create_user = unsafe {
+                NCryptCreatePersistedKey(
+                    prov,
+                    &mut new_user_key,
+                    NCRYPT_ECDSA_P256_ALGORITHM,
+                    key_name.as_ptr(),
+                    0,
+                    0,
+                )
+            };
+            if create_user == 0 && new_user_key != 0 {
+                return finalize_new_key(prov, new_user_key);
+            }
+            unsafe { NCryptFreeObject(prov) };
+            return Err(format!("NCryptCreatePersistedKey (user fallback) failed: 0x{create_user:08X}"));
+        }
+
+        unsafe { NCryptFreeObject(prov) };
+        Err(format!("NCryptCreatePersistedKey failed: 0x{create_machine:08X}"))
     }
 
     pub fn ensure_device_public_key() -> Result<Vec<u8>, String> {

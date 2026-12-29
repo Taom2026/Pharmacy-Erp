@@ -1,6 +1,15 @@
 import { useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
-import { verifyAdminCredentials } from '../store/adminAuthStore';
+import {
+  isNativeTauriRuntime,
+  nativeAuthLogin,
+} from '../bridge/desktopBridge';
+import {
+  getLoginLockStatus,
+  recordLoginFailure,
+  resetLoginAttempts,
+  verifyAdminCredentials,
+} from '../store/adminAuthStore';
 import {
   PharmacyBranding,
   resolveBrandName,
@@ -27,6 +36,7 @@ interface LoginScreenProps {
     roleId: RoleId;
     isSystemAdmin: boolean;
     mustChangePassword?: boolean;
+    initialSetupCompleted?: boolean;
   }) => void;
   onAuthEvent?: (event: {
     orgId: string;
@@ -49,16 +59,13 @@ export function LoginScreen({
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [failedAttempts, setFailedAttempts] = useState(0);
-  const [lockedUntil, setLockedUntil] = useState<number>(0);
   const [submitting, setSubmitting] = useState(false);
 
   const primaryOrg = state.organizations[0];
   const displayName = resolveBrandName(branding, primaryOrg, language);
 
-  const recordFailure = (attemptedUsername: string) => {
-    const nextFails = failedAttempts + 1;
-    setFailedAttempts(nextFails);
+  const handleFailure = (attemptedUsername: string, customError?: string) => {
+    const rl = recordLoginFailure();
     const defaultOrgId = primaryOrg?.id ?? 'org-nile';
     const defaultBranchId = resolveDefaultLocationId(state, defaultOrgId);
     onAuthEvent?.({
@@ -66,15 +73,15 @@ export function LoginScreen({
       branchId: defaultBranchId,
       actor: attemptedUsername || 'unknown',
       action: 'LOGIN_FAILED',
-      summary: `Failed login attempt for username "${attemptedUsername || 'unknown'}" (${nextFails}/5)`,
+      summary: `Failed login attempt for username "${attemptedUsername || 'unknown'}" (attempt ${rl.failedAttempts})`,
     });
-    if (nextFails >= 5) {
-      setLockedUntil(Date.now() + 30_000);
-      setFailedAttempts(0);
+    if (customError) {
+      setError(customError);
+    } else if (rl.locked) {
       setError(
         isAr
-          ? 'تم تجاوز 5 محاولات خاطئة. يرجى الانتظار 30 ثانية.'
-          : 'Too many failed attempts. Please wait 30 seconds.',
+          ? `تم تجاوز الحد المسموح للمحاولات الخاطئة. يرجى الانتظار ${rl.retryAfterSecs} ثانية.`
+          : `Too many failed attempts. Please wait ${rl.retryAfterSecs} seconds.`,
       );
     } else {
       setError(
@@ -87,13 +94,12 @@ export function LoginScreen({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const now = Date.now();
-    if (lockedUntil > now) {
-      const secs = Math.ceil((lockedUntil - now) / 1000);
+    const lock = getLoginLockStatus();
+    if (lock.locked) {
       setError(
         isAr
-          ? `تم قفل الدخول مؤقتاً. حاول بعد ${secs} ثانية.`
-          : `Login temporarily locked. Try again in ${secs}s.`,
+          ? `تم قفل الدخول مؤقتاً. حاول بعد ${lock.retryAfterSecs} ثانية.`
+          : `Login temporarily locked. Try again in ${lock.retryAfterSecs}s.`,
       );
       return;
     }
@@ -111,40 +117,79 @@ export function LoginScreen({
     setSubmitting(true);
     setError(null);
     try {
-      // 1. Check decoupled System Administrator accounts first
-      const adminCheck = await verifyAdminCredentials(cleanUser, password);
-      if (adminCheck.ok) {
-        const adminAccount = adminCheck.account;
-        const orgId = state.organizations.some((o) => o.id === adminAccount.orgId)
-          ? adminAccount.orgId
-          : (primaryOrg?.id ?? 'org-nile');
-        const branchId = isMultiBranchEnabled(state) && state.branches.some((b) => b.id === adminAccount.branchId && b.orgId === orgId)
-          ? adminAccount.branchId
-          : resolveDefaultLocationId(state, orgId);
+      // 1. On native Tauri Windows Desktop, verify against authoritative SQLite system_admins first.
+      if (isNativeTauriRuntime()) {
+        const nativeRes = await nativeAuthLogin(cleanUser, password);
+        if (nativeRes.ok && nativeRes.data.ok && nativeRes.data.account?.adminId) {
+          const adm = nativeRes.data.account;
+          const orgId = adm.orgId && state.organizations.some((o) => o.id === adm.orgId)
+            ? adm.orgId
+            : (primaryOrg?.id ?? 'org-nile');
+          const branchId = resolveDefaultLocationId(state, orgId);
+          resetLoginAttempts();
+          onAuthEvent?.({
+            orgId,
+            branchId,
+            actor: adm.username ?? cleanUser,
+            action: 'LOGIN_SUCCESS',
+            summary: `System administrator "${adm.username ?? cleanUser}" signed in`,
+          });
+          onLogin({
+            orgId,
+            branchId,
+            userId: adm.adminId!,
+            username: adm.username ?? cleanUser,
+            fullName: adm.displayName ?? (isAr ? 'مدير النظام' : 'System Administrator'),
+            roleId: 'owner',
+            isSystemAdmin: true,
+            mustChangePassword: adm.mustChangePassword || !adm.initialSetupCompleted,
+            initialSetupCompleted: adm.initialSetupCompleted,
+          });
+          return;
+        }
+        if (nativeRes.ok && nativeRes.data.locked) {
+          const msg = isAr
+            ? (nativeRes.data.errorAr || `تم قفل الدخول مؤقتاً. حاول بعد ${nativeRes.data.retryAfterSecs} ثانية.`)
+            : (nativeRes.data.errorEn || `Login temporarily locked. Try again in ${nativeRes.data.retryAfterSecs}s.`);
+          setError(msg);
+          return;
+        }
+      } else {
+        // 1b. Web preview / non-Tauri fallback: check decoupled local System Administrator store
+        const adminCheck = await verifyAdminCredentials(cleanUser, password);
+        if (adminCheck.ok) {
+          const adminAccount = adminCheck.account;
+          const orgId = state.organizations.some((o) => o.id === adminAccount.orgId)
+            ? adminAccount.orgId
+            : (primaryOrg?.id ?? 'org-nile');
+          const branchId = isMultiBranchEnabled(state) && state.branches.some((b) => b.id === adminAccount.branchId && b.orgId === orgId)
+            ? adminAccount.branchId
+            : resolveDefaultLocationId(state, orgId);
 
-        setFailedAttempts(0);
-        setLockedUntil(0);
-        onAuthEvent?.({
-          orgId,
-          branchId,
-          actor: adminAccount.username,
-          action: 'LOGIN_SUCCESS',
-          summary: `System administrator "${adminAccount.username}" signed in`,
-        });
-        onLogin({
-          orgId,
-          branchId,
-          userId: adminAccount.id,
-          username: adminAccount.username,
-          fullName: adminAccount.displayName,
-          roleId: 'owner',
-          isSystemAdmin: true,
-          mustChangePassword: adminAccount.mustChangePassword,
-        });
-        return;
+          resetLoginAttempts();
+          onAuthEvent?.({
+            orgId,
+            branchId,
+            actor: adminAccount.username,
+            action: 'LOGIN_SUCCESS',
+            summary: `System administrator "${adminAccount.username}" signed in`,
+          });
+          onLogin({
+            orgId,
+            branchId,
+            userId: adminAccount.id,
+            username: adminAccount.username,
+            fullName: adminAccount.displayName,
+            roleId: 'owner',
+            isSystemAdmin: true,
+            mustChangePassword: adminAccount.mustChangePassword || !adminAccount.initialSetupCompleted,
+            initialSetupCompleted: adminAccount.initialSetupCompleted,
+          });
+          return;
+        }
       }
 
-      // 2. Otherwise search active employee accounts across organizations (no org/branch selector required)
+      // 2. Otherwise search active employee accounts across organizations
       const matchingEmployees = state.employees.filter(
         (u) => u.isActive && u.username.toLowerCase() === cleanUser,
       );
@@ -160,8 +205,7 @@ export function LoginScreen({
               ? assignedLoc
               : resolveDefaultLocationId(state, orgId);
 
-          setFailedAttempts(0);
-          setLockedUntil(0);
+          resetLoginAttempts();
           onAuthEvent?.({
             orgId,
             branchId,
@@ -178,12 +222,13 @@ export function LoginScreen({
             roleId: emp.roleId,
             isSystemAdmin: false,
             mustChangePassword: Boolean(emp.mustChangePassword),
+            initialSetupCompleted: true,
           });
           return;
         }
       }
 
-      recordFailure(cleanUser);
+      handleFailure(cleanUser);
     } finally {
       setSubmitting(false);
     }

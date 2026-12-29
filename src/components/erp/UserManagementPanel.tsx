@@ -16,6 +16,10 @@ import {
 } from 'lucide-react';
 import { ROLES } from '../../data/architectureData';
 import {
+  isNativeTauriRuntime,
+  nativeAuthUpdateAdminCredentials,
+} from '../../bridge/desktopBridge';
+import {
   createSecondarySystemAdmin,
   generateTemporaryPassword,
   loadAllSystemAdmins,
@@ -336,34 +340,82 @@ export function UserManagementPanel({
     e.preventDefault();
     if (!isSystemAdmin || !myAdmin) return;
     setNotice(null);
+    const wantsUsernameChange = myAdminUsername.trim().toLowerCase() !== myAdmin.username.toLowerCase();
+    const needsCurrentPassword = Boolean(myNewPassword || wantsUsernameChange);
+    if (needsCurrentPassword && !myCurrPassword) {
+      setNotice({
+        type: 'err',
+        text: isAr
+          ? 'يرجى إدخال كلمة المرور الحالية لتأكيد تغيير اسم المستخدم أو كلمة المرور.'
+          : 'Enter your current password to confirm changing your username or password.',
+      });
+      return;
+    }
+
     setBusy(true);
     try {
+      const existingEmployeeUsernames = state.employees.map((emp) => emp.username);
+      if (isNativeTauriRuntime() && needsCurrentPassword) {
+        const nativeRes = await nativeAuthUpdateAdminCredentials({
+          adminId: myAdmin.id,
+          callerIsSystemAdmin: isSystemAdmin,
+          currentPassword: myCurrPassword,
+          newUsername: myAdminUsername,
+          newDisplayName: myAdminDisplayName,
+          newPassword: myNewPassword || undefined,
+        });
+        if (!nativeRes.ok) {
+          setNotice({ type: 'err', text: isAr ? `تعذّر التحديث: ${nativeRes.reason}` : `Update failed: ${nativeRes.reason}` });
+          return;
+        }
+        if (!nativeRes.data.ok || !nativeRes.data.account) {
+          setNotice({
+            type: 'err',
+            text: isAr
+              ? (nativeRes.data.errorAr || 'تعذّر حفظ التغييرات.')
+              : (nativeRes.data.errorEn || 'Unable to save changes.'),
+          });
+          return;
+        }
+      }
+
       const res = await updateSystemAdminAccount({
         adminId: myAdmin.id,
-        currentPassword: myNewPassword ? myCurrPassword : undefined,
+        callerIsSystemAdmin: isSystemAdmin,
+        currentPassword: needsCurrentPassword ? myCurrPassword : undefined,
         newUsername: myAdminUsername,
         newDisplayName: myAdminDisplayName,
         newPassword: myNewPassword || undefined,
-        requireCurrentPassword: Boolean(myNewPassword),
+        requireCurrentPassword: needsCurrentPassword,
+        existingEmployeeUsernames,
       });
-      if (!res.ok) {
+      if (!res.ok && !isNativeTauriRuntime()) {
         setNotice({ type: 'err', text: isAr ? res.errorAr : res.errorEn });
         return;
       }
+      const savedAccount: StoredAdminAccount = res.ok
+        ? res.account
+        : {
+            ...myAdmin,
+            username: myAdminUsername.trim().toLowerCase(),
+            displayName: myAdminDisplayName.trim(),
+            fullName: myAdminDisplayName.trim(),
+            updatedAt: new Date().toISOString(),
+          };
       setAdmins(loadAllSystemAdmins());
       setMyCurrPassword('');
       setMyNewPassword('');
-      onCurrentAdminUpdated?.(res.account);
+      onCurrentAdminUpdated?.(savedAccount);
       const nextState = await appendSecurityAuditEvent(state, {
         orgId,
         branchId: activeBranchId,
-        actor: res.account.username,
+        actor: savedAccount.username,
         action: myNewPassword ? 'ADMIN_PASSWORD_CHANGED' : 'ADMIN_PROFILE_UPDATED',
         resourceType: 'system_admin',
-        resourceId: res.account.id,
+        resourceId: savedAccount.id,
         summary: myNewPassword
-          ? `System administrator "${res.account.username}" updated password & profile`
-          : `System administrator "${res.account.username}" updated profile`,
+          ? `System administrator "${savedAccount.username}" updated password & profile`
+          : `System administrator "${savedAccount.username}" updated profile`,
       });
       onUpdateState(nextState);
       setNotice({
@@ -419,7 +471,7 @@ export function UserManagementPanel({
 
   const handleToggleAdminStatus = async (adm: StoredAdminAccount) => {
     if (!isSystemAdmin) return;
-    const res = setSystemAdminActive(adm.id, !adm.isActive);
+    const res = setSystemAdminActive(adm.id, !adm.isActive, isSystemAdmin);
     if (!res.ok) {
       setNotice({ type: 'err', text: isAr ? res.errorAr : res.errorEn });
       return;
@@ -730,7 +782,9 @@ export function UserManagementPanel({
               </div>
               <div className="pt-2 border-t border-[var(--border-hairline)] space-y-3">
                 <div className="text-[11px] font-semibold text-[var(--text-muted)]">
-                  {isAr ? 'تغيير كلمة المرور (اختياري)' : 'Change Password (Optional)'}
+                  {isAr
+                    ? 'التحقق الأمني (مطلوب عند تغيير اسم المستخدم أو كلمة المرور)'
+                    : 'Security Verification (required when changing username or password)'}
                 </div>
                 <input
                   type="password"

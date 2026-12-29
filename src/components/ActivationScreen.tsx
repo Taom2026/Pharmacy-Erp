@@ -27,7 +27,7 @@ interface ActivationScreenProps {
   branding: PharmacyBranding;
   primaryOrg?: Organization;
   status: LicenseStatusDto;
-  onRefreshStatus: () => Promise<void>;
+  onRefreshStatus: (options?: { silent?: boolean }) => Promise<void>;
   onActivated: (nextStatus: LicenseStatusDto) => void;
   onToggleLanguage: () => void;
   onToggleTheme: () => void;
@@ -88,9 +88,17 @@ export function ActivationScreen({
     try {
       const res = await nativeLicenseActivatePassword(check.cleaned);
       if (!res.ok) {
-        setError(res.reason);
-        setInstallPassword('');
-        await onRefreshStatus();
+        const lower = res.reason.toLowerCase();
+        if (lower.includes('not found') || lower.includes('unknown command')) {
+          setError(
+            isAr
+              ? 'نسخة تطبيق Windows المثبّتة قديمة ولا تحتوي على أمر التفعيل بكلمة مرور التثبيت بعد. يرجى تثبيت أحدث إصدار مبني من المشروع.'
+              : 'This installed Windows build is outdated and does not yet include the installation-password command. Please install the latest rebuilt release.',
+          );
+        } else {
+          setError(res.reason);
+        }
+        await onRefreshStatus({ silent: true });
         return;
       }
       if (res.data.valid) {
@@ -109,7 +117,7 @@ export function ActivationScreen({
     setRefreshing(true);
     setError(null);
     try {
-      await onRefreshStatus();
+      await onRefreshStatus({ silent: true });
     } finally {
       setRefreshing(false);
     }
@@ -242,6 +250,14 @@ export function ActivationScreen({
             {error && (
               <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
                 {error}
+              </div>
+            )}
+
+            {!status.platformSupported && (
+              <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                {isAr
+                  ? 'التفعيل متاح حصرياً داخل تطبيق Windows Desktop المثبّت.'
+                  : 'Activation is only available inside the installed Windows Desktop app.'}
               </div>
             )}
 

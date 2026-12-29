@@ -148,6 +148,81 @@ export async function nativeLicenseCheckOnlineRevocation() {
   return invokeDesktop<OnlineRevocationCheckResultDto>('license_check_online_revocation');
 }
 
+export interface NativeAdminAccountStatusDto {
+  initialized: boolean;
+  adminId: string | null;
+  username: string | null;
+  displayName: string | null;
+  orgId: string | null;
+  isPrimary: boolean;
+  isActive: boolean;
+  mustChangePassword: boolean;
+  initialSetupCompleted: boolean;
+  setupCompletedAt: string | null;
+}
+
+export interface NativeAdminAuthResultDto {
+  ok: boolean;
+  locked: boolean;
+  retryAfterSecs: number;
+  account: NativeAdminAccountStatusDto | null;
+  errorAr: string | null;
+  errorEn: string | null;
+}
+
+export async function nativeAuthEnsureInitialAdmin(defaultOrgId?: string | null) {
+  return invokeDesktop<NativeAdminAccountStatusDto>('auth_ensure_initial_admin', {
+    defaultOrgId: defaultOrgId ?? null,
+  });
+}
+
+export async function nativeAuthGetPrimaryStatus() {
+  return invokeDesktop<NativeAdminAccountStatusDto>('auth_get_primary_status');
+}
+
+export async function nativeAuthLogin(username: string, password: string) {
+  return invokeDesktop<NativeAdminAuthResultDto>('auth_login', {
+    username,
+    password,
+  });
+}
+
+export async function nativeAuthCompleteInitialSetup(input: {
+  adminId: string;
+  currentPassword: string;
+  newUsername: string;
+  newDisplayName?: string;
+  newPassword: string;
+  confirmPassword: string;
+}) {
+  return invokeDesktop<NativeAdminAuthResultDto>('auth_complete_initial_setup', {
+    adminId: input.adminId,
+    currentPassword: input.currentPassword,
+    newUsername: input.newUsername,
+    newDisplayName: input.newDisplayName?.trim() ? input.newDisplayName.trim() : null,
+    newPassword: input.newPassword,
+    confirmPassword: input.confirmPassword,
+  });
+}
+
+export async function nativeAuthUpdateAdminCredentials(input: {
+  adminId: string;
+  callerIsSystemAdmin: boolean;
+  currentPassword: string;
+  newUsername?: string;
+  newDisplayName?: string;
+  newPassword?: string;
+}) {
+  return invokeDesktop<NativeAdminAuthResultDto>('auth_update_admin_credentials', {
+    adminId: input.adminId,
+    callerIsSystemAdmin: input.callerIsSystemAdmin,
+    currentPassword: input.currentPassword,
+    newUsername: input.newUsername?.trim() ? input.newUsername.trim() : null,
+    newDisplayName: input.newDisplayName?.trim() ? input.newDisplayName.trim() : null,
+    newPassword: input.newPassword ? input.newPassword : null,
+  });
+}
+
 // Fast deterministic SHA-256-like fallback digest when crypto.subtle is unavailable;
 // uses real Web Crypto SHA-256 whenever running in a secure context.
 export async function computeAuditHash(input: string): Promise<string> {
