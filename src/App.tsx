@@ -117,11 +117,36 @@ export default function App() {
   });
 
   const isDesktopRuntime = isNativeTauriRuntime();
+  const isDevPreview = import.meta.env.DEV && !isDesktopRuntime;
+  const [devPreviewMode, setDevPreviewMode] = useState<'desktop' | 'portal'>(() => {
+    if (!import.meta.env.DEV) return 'portal';
+    try {
+      return new URLSearchParams(window.location.search).get('view') === 'portal'
+        ? 'portal'
+        : 'desktop';
+    } catch {
+      return 'desktop';
+    }
+  });
   const [licenseStatus, setLicenseStatus] = useState<LicenseStatusDto | null>(null);
   const [licenseChecking, setLicenseChecking] = useState<boolean>(isDesktopRuntime);
   const [adminConfigured, setAdminConfigured] = useState<boolean>(() => isAdminInitialized());
   const [erpState, setErpState] = useState<ErpState>(() => loadErpState());
   const [session, setSession] = useState<Session | null>(() => {
+    if (!isDesktopRuntime && import.meta.env.DEV) {
+      const initialOrg = loadErpState().organizations[0];
+      const orgId = initialOrg?.id || 'org-nile';
+      return {
+        orgId,
+        branchId: resolveDefaultLocationId(loadErpState(), orgId) || 'br-krt-01',
+        userId: 'dev-preview-owner',
+        username: 'admin-preview',
+        fullName: 'معاينة مدير النظام (Windows)',
+        roleId: 'owner',
+        isSystemAdmin: true,
+        mustChangePassword: false,
+      };
+    }
     if (!isDesktopRuntime) return null;
     try {
       const saved = localStorage.getItem('pharmacy_erp_session_v1');
@@ -157,7 +182,7 @@ export default function App() {
   const [showDocsModal, setShowDocsModal] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [docsTab, setDocsTab] = useState<'inspection' | 'architecture' | 'database'>('architecture');
-  const [isMaximized, setIsMaximized] = useState(true);
+  const [isMaximized, setIsMaximized] = useState(() => isDesktopRuntime);
   const [isMinimized, setIsMinimized] = useState(false);
   const [showCloseNotice, setShowCloseNotice] = useState(false);
 
@@ -305,6 +330,7 @@ export default function App() {
   const handleLogin = (newSession: Session) => {
     setSession(newSession);
     setActiveModule('dashboard');
+    if (isDevPreview && newSession.userId === 'dev-preview-owner') return;
     try {
       localStorage.setItem('pharmacy_erp_session_v1', JSON.stringify(newSession));
     } catch {
@@ -355,6 +381,9 @@ export default function App() {
 
   useEffect(() => {
     if (!session) return;
+    if (import.meta.env.DEV && !isDesktopRuntime && session.userId === 'dev-preview-owner') {
+      return;
+    }
     if (session.isSystemAdmin) {
       const adm = loadAllSystemAdmins().find((a) => a.id === session.userId);
       if (!adm || !adm.isActive) {
@@ -397,21 +426,51 @@ export default function App() {
 
   // Website / browser visitors can ONLY access the official Download Portal.
   // Login and workspace access are strictly restricted to the Windows Desktop app.
-  if (!isDesktopRuntime) {
+  // In local Vite dev server only (import.meta.env.DEV, stripped from prod builds),
+  // developers can preview the Windows Desktop window frame inside the emulator.
+  if (!isDesktopRuntime && !(isDevPreview && devPreviewMode === 'desktop')) {
     return (
-      <DownloadPortalPage
-        language={language}
-        theme={theme}
-        branding={branding}
-        primaryOrg={erpState.organizations[0]}
-        onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
-        onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
-      />
+      <>
+        <DownloadPortalPage
+          language={language}
+          theme={theme}
+          branding={branding}
+          primaryOrg={erpState.organizations[0]}
+          onToggleLanguage={() => setLanguage((p) => (p === 'ar' ? 'en' : 'ar'))}
+          onToggleTheme={() => setTheme((p) => (p === 'dark' ? 'light' : 'dark'))}
+        />
+        {isDevPreview && (
+          <div className="no-print fixed bottom-3 end-3 z-50 flex items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface)]/95 backdrop-blur px-2.5 py-1.5 shadow-lg text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                if (!session) {
+                  const orgId = erpState.organizations[0]?.id || 'org-nile';
+                  setSession({
+                    orgId,
+                    branchId: resolveDefaultLocationId(erpState, orgId) || 'br-krt-01',
+                    userId: 'dev-preview-owner',
+                    username: 'admin-preview',
+                    fullName: isAr ? 'معاينة مدير النظام (Windows)' : 'System Admin Preview (Windows)',
+                    roleId: 'owner',
+                    isSystemAdmin: true,
+                    mustChangePassword: false,
+                  });
+                }
+                setDevPreviewMode('desktop');
+              }}
+              className="px-3 py-1 rounded-full bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer"
+            >
+              {isAr ? 'فتح محاكي Windows' : 'Open Windows Preview'}
+            </button>
+          </div>
+        )}
+      </>
     );
   }
 
   // Windows Desktop installation protection: fail closed until live CNG/DPAPI challenge-response passes.
-  if (licenseChecking || !licenseStatus) {
+  if (!isDevPreview && (licenseChecking || !licenseStatus)) {
     return (
       <div
         dir={isAr ? 'rtl' : 'ltr'}
@@ -432,7 +491,7 @@ export default function App() {
     );
   }
 
-  if (!licenseStatus.valid) {
+  if (!isDevPreview && licenseStatus && !licenseStatus.valid) {
     return (
       <ActivationScreen
         language={language}
@@ -449,7 +508,7 @@ export default function App() {
   }
 
   // First launch inside the Windows Desktop app auto-provisions the System Administrator with a one-time temp password.
-  if (!adminConfigured) {
+  if (!isDevPreview && !adminConfigured) {
     const initialOrg = erpState.organizations[0];
     const defaultLocId = resolveDefaultLocationId(erpState, initialOrg?.id);
     return (
@@ -907,6 +966,20 @@ export default function App() {
           onClose={() => setShowBrandingModal(false)}
           onSave={handleUpdateBranding}
         />
+      )}
+      {isDevPreview && (
+        <div className="no-print fixed bottom-3 end-3 z-50 flex items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface)]/95 backdrop-blur px-3 py-1.5 shadow-lg text-[11px]">
+          <span className="font-semibold text-[var(--text-secondary)]">
+            {isAr ? 'محاكي سطح المكتب (Windows)' : 'Windows Desktop Preview'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setDevPreviewMode('portal')}
+            className="px-2.5 py-0.5 rounded-full border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] text-[var(--text-primary)] font-medium cursor-pointer"
+          >
+            {isAr ? 'بوابة التحميل' : 'Download Portal'}
+          </button>
+        </div>
       )}
     </div>
   );

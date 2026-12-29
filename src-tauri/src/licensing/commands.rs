@@ -51,6 +51,17 @@ pub fn license_import_revocation_list(
 }
 
 #[tauri::command]
+pub fn license_activate_password(
+    install_password: String,
+    lic: State<'_, ManagedLicenseService>,
+) -> Result<LicenseStatusDto, String> {
+    if install_password.len() > 256 {
+        return Err("Installation password exceeds maximum length.".to_string());
+    }
+    lic.0.activate_with_password(&install_password)
+}
+
+#[tauri::command]
 pub fn license_check_online_revocation(
     lic: State<'_, ManagedLicenseService>,
 ) -> OnlineRevocationCheckResultDto {

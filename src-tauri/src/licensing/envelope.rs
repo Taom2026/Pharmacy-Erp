@@ -284,3 +284,72 @@ pub fn is_license_expired(payload: &LicensePayload, now_rfc3339: &str) -> Result
         .map_err(|_| "Invalid current clock timestamp.".to_string())?;
     Ok(now_dt > exp_dt)
 }
+
+/// Official installation password verifier (salted 120,000-round SHA-256 hash).
+/// Plaintext password is NEVER stored in source code, binaries, SQLite, or backups.
+/// Can be rotated at build time via `TOM_INSTALL_PASSWORD_SALT_B64`,
+/// `TOM_INSTALL_PASSWORD_HASH_HEX`, and `TOM_INSTALL_PASSWORD_ITERATIONS`.
+pub const DEFAULT_INSTALL_PASSWORD_SALT_B64: &str =
+    "8O5J8j+tyCBDk174VjMXdvuH4uZHQ3Z2JLbrrfDKjWk=";
+pub const DEFAULT_INSTALL_PASSWORD_ITERATIONS: u32 = 120_000;
+pub const DEFAULT_INSTALL_PASSWORD_HASH_HEX: &str =
+    "f5ee1ac83dd9f4fdff56262402d7d22176b830216ed3dedbcfe5611ed06088ec";
+
+pub const INSTALL_ACTIVATION_PREFIX: &str = "TOMACT2.";
+
+/// Local DPAPI-sealed activation record bound to this Windows computer's CNG P-256 key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallActivationRecord {
+    pub schema_version: u8,
+    pub product: String,
+    pub method: String,
+    pub device_id: String,
+    pub device_public_key_b64: String,
+    pub activated_at: String,
+}
+
+/// Constant-time verification of the installation password against the configured salted hash.
+pub fn verify_install_password(
+    supplied_password: &str,
+    verifier_override: Option<(&str, &str, u32)>,
+) -> Result<(), String> {
+    let provided = supplied_password.trim();
+    if provided.is_empty() {
+        return Err("يرجى إدخال كلمة مرور التثبيت. / Please enter the installation password.".to_string());
+    }
+    if provided.len() > 256 {
+        return Err("كلمة مرور التثبيت تتجاوز الطول المسموح. / Installation password exceeds maximum length.".to_string());
+    }
+
+    let (salt_b64, expected_hex, iters) = if let Some(ov) = verifier_override {
+        ov
+    } else {
+        let salt_env = option_env!("TOM_INSTALL_PASSWORD_SALT_B64")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_INSTALL_PASSWORD_SALT_B64);
+        let hash_env = option_env!("TOM_INSTALL_PASSWORD_HASH_HEX")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_INSTALL_PASSWORD_HASH_HEX);
+        let iter_env = option_env!("TOM_INSTALL_PASSWORD_ITERATIONS")
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_INSTALL_PASSWORD_ITERATIONS);
+        (salt_env, hash_env, iter_env)
+    };
+
+    let salt = B64_STD
+        .decode(salt_b64.trim())
+        .or_else(|_| B64_URL.decode(salt_b64.trim()))
+        .map_err(|_| "Installation password verifier salt is corrupted.".to_string())?;
+    let derived = derive_activation_password_hash(provided, &salt, iters);
+    let expected_lower = expected_hex.trim().to_ascii_lowercase();
+    let ok = derived.len() == expected_lower.len()
+        && derived.as_bytes().ct_eq(expected_lower.as_bytes()).unwrap_u8() == 1;
+    if !ok {
+        return Err("كلمة مرور التثبيت غير صحيحة. / Invalid installation password.".to_string());
+    }
+    Ok(())
+}
+

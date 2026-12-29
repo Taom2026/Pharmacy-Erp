@@ -57,6 +57,7 @@ pub fn run() {
             hardware::printer_commands::print_escpos_test_slip,
             licensing::commands::license_get_status,
             licensing::commands::license_get_device_request,
+            licensing::commands::license_activate_password,
             licensing::commands::license_activate_key,
             licensing::commands::license_import_revocation_list,
             licensing::commands::license_check_online_revocation,

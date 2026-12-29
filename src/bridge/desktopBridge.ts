@@ -122,6 +122,12 @@ export async function nativeLicenseGetDeviceRequest() {
   return invokeDesktop<DeviceRequestDto>('license_get_device_request');
 }
 
+export async function nativeLicenseActivatePassword(installPassword: string) {
+  return invokeDesktop<LicenseStatusDto>('license_activate_password', {
+    installPassword,
+  });
+}
+
 export async function nativeLicenseActivateKey(
   licenseKey: string,
   activationPassword?: string,

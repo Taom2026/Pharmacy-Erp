@@ -374,3 +374,104 @@ fn persistent_rate_limiter_locks_after_max_failed_attempts() {
     assert!(status.locked_until_epoch_secs.is_some());
     assert!(svc.activate_with_license("TOMLIC1.bad.bad", None).unwrap_err().contains("Retry in"));
 }
+
+#[test]
+fn install_password_activates_device_and_persists_offline() {
+    use base64::engine::general_purpose::STANDARD as B64_STD;
+
+    let dir = TempDirGuard::new("install_pw_ok");
+    let provider = MockWindowsProvider::new("PC-A");
+    let salt = b"test-only-salt-32-bytes-01234567";
+    let test_pw = "TestOnly#Pw123";
+    let hash_hex = derive_activation_password_hash(test_pw, salt, 10_000);
+    let svc = LicenseService::with_install_password_verifier(
+        dir.0.clone(),
+        Box::new(provider),
+        B64_STD.encode(salt),
+        hash_hex,
+        10_000,
+    );
+
+    let initial = svc.verify_status();
+    assert!(!initial.valid);
+    assert_eq!(initial.status, LicenseStatusKind::ActivationRequired);
+    assert!(initial.requires_activation_password);
+
+    assert!(svc.activate_with_password("wrong-password").is_err());
+
+    let activated = svc
+        .activate_with_password(test_pw)
+        .expect("valid install password should activate");
+    assert!(activated.valid);
+    assert_eq!(activated.status, LicenseStatusKind::Active);
+    assert_eq!(activated.edition.as_deref(), Some("Windows Desktop"));
+
+    // Subsequent offline verification succeeds without asking again
+    let rechecked = svc.verify_status();
+    assert!(rechecked.valid);
+    assert_eq!(rechecked.status, LicenseStatusKind::Active);
+}
+
+#[test]
+fn copied_install_activation_file_is_rejected_on_second_pc() {
+    use base64::engine::general_purpose::STANDARD as B64_STD;
+
+    let dir_a = TempDirGuard::new("install_pw_copy_a");
+    let dir_b = TempDirGuard::new("install_pw_copy_b");
+    let salt = b"test-only-salt-32-bytes-89abcdef";
+    let test_pw = "TestOnly#Copy456";
+    let hash_hex = derive_activation_password_hash(test_pw, salt, 10_000);
+
+    let svc_a = LicenseService::with_install_password_verifier(
+        dir_a.0.clone(),
+        Box::new(MockWindowsProvider::new("PC-A")),
+        B64_STD.encode(salt),
+        hash_hex.clone(),
+        10_000,
+    );
+    assert!(svc_a.activate_with_password(test_pw).unwrap().valid);
+
+    // Copy DPAPI-sealed activation file from PC-A to PC-B
+    std::fs::copy(dir_a.0.join("device.license"), dir_b.0.join("device.license")).unwrap();
+
+    let svc_b = LicenseService::with_install_password_verifier(
+        dir_b.0.clone(),
+        Box::new(MockWindowsProvider::new("PC-B")),
+        B64_STD.encode(salt),
+        hash_hex,
+        10_000,
+    );
+    let copied_status = svc_b.verify_status();
+    assert!(!copied_status.valid);
+    assert_eq!(copied_status.status, LicenseStatusKind::WrongDevice);
+    assert!(svc_b.activate_with_password(test_pw).unwrap().valid);
+}
+
+#[test]
+fn install_password_rate_limiter_locks_after_max_failed_attempts() {
+    use base64::engine::general_purpose::STANDARD as B64_STD;
+
+    let dir = TempDirGuard::new("install_pw_lock");
+    let salt = b"test-only-salt-32-bytes-locktest";
+    let hash_hex = derive_activation_password_hash("TestOnly#Lock789", salt, 10_000);
+    let svc = LicenseService::with_install_password_verifier(
+        dir.0.clone(),
+        Box::new(MockWindowsProvider::new("PC-A")),
+        B64_STD.encode(salt),
+        hash_hex,
+        10_000,
+    );
+
+    for _ in 0..MAX_FAILED_ATTEMPTS {
+        assert!(svc.activate_with_password("bad-pass").is_err());
+    }
+
+    let status = svc.verify_status();
+    assert_eq!(status.remaining_attempts, 0);
+    assert!(status.locked_until_epoch_secs.is_some());
+    assert!(svc
+        .activate_with_password("TestOnly#Lock789")
+        .unwrap_err()
+        .contains("Retry in"));
+}
+

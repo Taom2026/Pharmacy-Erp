@@ -8,6 +8,7 @@ import {
   MAX_LICENSE_BYTES,
   MAX_REVOCATION_BYTES,
   serializeDeviceRequestForExport,
+  validateInstallPasswordInput,
   validateLicenseTokenFormat,
   validateRevocationTokenFormat,
 } from './licensingHelper';
@@ -93,3 +94,13 @@ test('ERP state contains zero device-bound license artifacts', () => {
   assert.equal(containsForbiddenLicenseFields({ ...state, deviceLicense: 'TOMLIC1.x.y' }), true);
   assert.equal(containsForbiddenLicenseFields({ ...state, cngPrivateKey: 'secret' }), true);
 });
+
+test('validateInstallPasswordInput trims valid input and rejects empty or oversized values', () => {
+  assert.equal(validateInstallPasswordInput('').ok, false);
+  assert.equal(validateInstallPasswordInput('   ').ok, false);
+  assert.equal(validateInstallPasswordInput('a'.repeat(257)).ok, false);
+  const ok = validateInstallPasswordInput('  SampleTestPw  ');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.cleaned, 'SampleTestPw');
+});
+

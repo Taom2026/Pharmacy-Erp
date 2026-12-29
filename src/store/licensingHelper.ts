@@ -48,6 +48,29 @@ export function validateRevocationTokenFormat(raw: string): EnvelopeValidationRe
   return validateEnvelope(raw, REVOCATION_FORMAT_PREFIX, MAX_REVOCATION_BYTES, 'Revocation list');
 }
 
+export function validateInstallPasswordInput(raw: string): {
+  ok: boolean;
+  cleaned: string;
+  error?: string;
+} {
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    return {
+      ok: false,
+      cleaned: '',
+      error: 'يرجى إدخال كلمة مرور التثبيت. / Please enter the installation password.',
+    };
+  }
+  if (cleaned.length > 256) {
+    return {
+      ok: false,
+      cleaned: '',
+      error: 'كلمة المرور تتجاوز الحد المسموح. / Password exceeds maximum length.',
+    };
+  }
+  return { ok: true, cleaned };
+}
+
 export function serializeDeviceRequestForExport(request: DeviceRequestDto): string {
   return `${JSON.stringify(request, null, 2)}\n`;
 }
@@ -80,12 +103,12 @@ export function getLicenseStatusBadgeMeta(
       };
     case 'activation_required':
       return {
-        label: isAr ? 'يتطلب تفعيل الجهاز' : 'Activation Required',
+        label: isAr ? 'يتطلب كلمة مرور التثبيت' : 'Installation Password Required',
         toneClass: 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/30',
       };
     case 'wrong_device':
       return {
-        label: isAr ? 'ترخيص جهاز مختلف' : 'Wrong Computer',
+        label: isAr ? 'جهاز غير مفعّل' : 'Different Computer',
         toneClass: 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/30',
       };
     case 'revoked':
