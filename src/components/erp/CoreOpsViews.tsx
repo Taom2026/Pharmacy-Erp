@@ -282,29 +282,6 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
           )}
         </section>
       </div>
-      {expirySuccessMsg && (
-        <div className="px-4 py-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 text-xs font-medium">
-          {expirySuccessMsg}
-        </div>
-      )}
-
-      <EditExpiryModal
-        batch={expiryEditBatchId ? batches.find((b) => b.id === expiryEditBatchId) ?? null : null}
-        product={(() => {
-          const target = batches.find((b) => b.id === expiryEditBatchId);
-          return target ? state.products.find((p) => p.id === target.productId) : undefined;
-        })()}
-        state={state}
-        orgId={orgId}
-        branchId={branchId}
-        actor={actor}
-        language={language}
-        onClose={() => setExpiryEditBatchId(null)}
-        onUpdated={(next, message) => {
-          onUpdateState(next);
-          setExpirySuccessMsg(message);
-        }}
-      />
     </div>
   );
 }
@@ -2682,6 +2659,29 @@ export function InventoryView({
           </div>
         </section>
       )}
+      {expirySuccessMsg && (
+        <div className="px-4 py-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-300 text-xs font-medium">
+          {expirySuccessMsg}
+        </div>
+      )}
+
+      <EditExpiryModal
+        batch={expiryEditBatchId ? batches.find((b) => b.id === expiryEditBatchId) ?? null : null}
+        product={(() => {
+          const target = batches.find((b) => b.id === expiryEditBatchId);
+          return target ? state.products.find((p) => p.id === target.productId) : undefined;
+        })()}
+        state={state}
+        orgId={orgId}
+        branchId={branchId}
+        actor={actor}
+        language={language}
+        onClose={() => setExpiryEditBatchId(null)}
+        onUpdated={(next, message) => {
+          onUpdateState(next);
+          setExpirySuccessMsg(message);
+        }}
+      />
     </div>
   );
 }

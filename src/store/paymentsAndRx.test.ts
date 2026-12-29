@@ -210,7 +210,7 @@ describe('Prescription Number Removal & Bank Payment ("بنكي") Upgrade', () =
     assert.equal(getPaymentMethodLabel('bank', 'en'), 'Bank');
     assert.equal(getPaymentMethodLabel('cash', 'ar'), 'كاش');
     assert.equal(getPaymentMethodLabel('credit', 'ar'), 'آجل');
-    assert.equal(getPaymentMethodLabel('mixed', 'ar'), 'مختلط');
+    assert.equal(getPaymentMethodLabel('mixed', 'ar'), 'كاش وبنك');
   });
 
   it('5 & 11. Active banks filter excludes inactive banks and blocks inactive bank payment', async () => {
@@ -315,7 +315,7 @@ describe('Prescription Number Removal & Bank Payment ("بنكي") Upgrade', () =
     if (!res.ok) return;
 
     assert.equal(isInvoiceMixedPayment(res.invoice), true);
-    assert.equal(formatInvoicePaymentSummary(res.invoice, res.state.banks, 'ar'), 'مختلط');
+    assert.equal(formatInvoicePaymentSummary(res.invoice, res.state.banks, 'ar'), 'كاش وبنك');
     assert.equal(res.invoice.payments?.length, 2);
 
     const cashGlId = findAccountByCode(res.state, orgId, '1010');
@@ -458,7 +458,7 @@ describe('Prescription Number Removal & Bank Payment ("بنكي") Upgrade', () =
       language: 'ar',
       banks: mixedSale.state.banks,
     });
-    assert.equal(mixedReceipt.paymentMethodLabel, 'مختلط');
+    assert.equal(mixedReceipt.paymentMethodLabel, 'كاش وبنك');
     assert.equal(mixedReceipt.paymentLines.length, 2);
     assert.equal(mixedReceipt.paymentLines[0].amountMinor, 40_000_00);
     assert.equal(mixedReceipt.paymentLines[1].amountMinor, 60_000_00);

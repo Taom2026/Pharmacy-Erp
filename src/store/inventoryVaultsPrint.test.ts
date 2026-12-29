@@ -228,7 +228,7 @@ describe('Inventory Stock Entry, Barcode Registration & Batch Integrity', () => 
     assert.equal(linked.ok, true);
     if (!linked.ok) return;
     assert.equal(linked.state.products.length, prodCountBefore);
-    const lookup = lookupProductByBarcode(linked.state.products, orgId, '6299990001234');
+    const lookup = lookupProductByBarcode(linked.state.products, '6299990001234');
     assert.equal(lookup.product?.id, products[0].id);
 
     // Attempting to assign the same alt barcode to another medicine must fail
@@ -545,8 +545,8 @@ describe('Payment Terminology & Unified Print Document Identity', () => {
     const { org } = setup();
     const customBranding = {
       ...DEFAULT_BRANDING,
-      pharmacyNameAr: 'صيدلية الشفاء التخصصية',
-      pharmacyNameEn: 'Al-Shifa Specialty Pharmacy',
+      customNameAr: 'صيدلية الشفاء التخصصية',
+      customNameEn: 'Al-Shifa Specialty Pharmacy',
       addressAr: 'الخرطوم — الرياض',
       addressEn: 'Khartoum — Riyadh',
       phone: '0911223344',
