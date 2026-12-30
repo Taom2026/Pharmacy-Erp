@@ -79,9 +79,20 @@ mod win_impl {
     };
 
     const NCRYPT_SILENT_FLAG: u32 = 0x0000_0040;
-    const NTE_BAD_KEYSET: i32 = -2146893802; // 0x80090016
-    const NTE_NOT_FOUND: i32 = -2146893807; // 0x80090011
-    const NTE_PERM: i32 = -2146893808; // 0x80090010
+    const NTE_PERM: i32 = 0x8009_0010u32 as i32; // Access denied
+    const NTE_EXISTS: i32 = 0x8009_000Fu32 as i32; // Key already exists
+    const E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32; // Win32 access denied
+
+    fn is_access_denied(status: i32) -> bool {
+        status == NTE_PERM || status == E_ACCESSDENIED
+    }
+
+    enum FinalizeResult {
+        Ok,
+        AccessDenied(i32),
+        Exists(i32),
+        Err { step: &'static str, status: i32 },
+    }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -96,10 +107,7 @@ mod win_impl {
         Ok(prov)
     }
 
-    fn finalize_new_key(
-        prov: NCRYPT_PROV_HANDLE,
-        key: NCRYPT_KEY_HANDLE,
-    ) -> Result<(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE), String> {
+    fn finalize_new_key(key: NCRYPT_KEY_HANDLE) -> FinalizeResult {
         // Explicitly disable key export (0 = non-exportable private key)
         let export_policy: u32 = 0;
         let prop_status = unsafe {
@@ -114,21 +122,55 @@ mod win_impl {
         if prop_status != 0 {
             unsafe {
                 NCryptFreeObject(key);
-                NCryptFreeObject(prov);
             }
-            return Err(format!("Failed to lock CNG export policy: 0x{prop_status:08X}"));
+            return if is_access_denied(prop_status) {
+                FinalizeResult::AccessDenied(prop_status)
+            } else {
+                FinalizeResult::Err {
+                    step: "NCryptSetProperty(NCRYPT_EXPORT_POLICY_PROPERTY)",
+                    status: prop_status,
+                }
+            };
         }
 
         let fin_status = unsafe { NCryptFinalizeKey(key, 0) };
         if fin_status != 0 {
             unsafe {
                 NCryptFreeObject(key);
-                NCryptFreeObject(prov);
             }
-            return Err(format!("NCryptFinalizeKey failed: 0x{fin_status:08X}"));
+            return if is_access_denied(fin_status) {
+                FinalizeResult::AccessDenied(fin_status)
+            } else if fin_status == NTE_EXISTS {
+                FinalizeResult::Exists(fin_status)
+            } else {
+                FinalizeResult::Err {
+                    step: "NCryptFinalizeKey",
+                    status: fin_status,
+                }
+            };
         }
 
-        Ok((prov, key))
+        FinalizeResult::Ok
+    }
+
+    fn try_open_user_key(prov: NCRYPT_PROV_HANDLE, key_name: &[u16]) -> Result<NCRYPT_KEY_HANDLE, i32> {
+        let mut user_key: NCRYPT_KEY_HANDLE = 0;
+        let status = unsafe {
+            NCryptOpenKey(
+                prov,
+                &mut user_key,
+                key_name.as_ptr(),
+                0,
+                NCRYPT_SILENT_FLAG,
+            )
+        };
+        if status == 0 && user_key != 0 {
+            return Ok(user_key);
+        }
+        if user_key != 0 {
+            unsafe { NCryptFreeObject(user_key) };
+        }
+        Err(status)
     }
 
     fn open_or_create_machine_key(create_if_missing: bool) -> Result<(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE), String> {
@@ -149,36 +191,33 @@ mod win_impl {
         if open_machine == 0 && key != 0 {
             return Ok((prov, key));
         }
+        if key != 0 {
+            unsafe { NCryptFreeObject(key) };
+            key = 0;
+        }
 
         // 2. Fallback: open per-user persisted non-exportable CNG key (for standard non-admin accounts)
-        let mut user_key: NCRYPT_KEY_HANDLE = 0;
-        let open_user = unsafe {
-            NCryptOpenKey(
-                prov,
-                &mut user_key,
-                key_name.as_ptr(),
-                0,
-                NCRYPT_SILENT_FLAG,
-            )
+        let open_user_err = match try_open_user_key(prov, &key_name) {
+            Ok(user_key) => return Ok((prov, user_key)),
+            Err(status) => status,
         };
-        if open_user == 0 && user_key != 0 {
-            return Ok((prov, user_key));
-        }
 
         if !create_if_missing {
             unsafe { NCryptFreeObject(prov) };
-            if open_machine == NTE_PERM && open_user == NTE_PERM {
+            if is_access_denied(open_machine) && is_access_denied(open_user_err) {
                 return Err(
                     "Access denied opening Windows CNG key. Run once as Administrator or check Windows key permissions."
                         .to_string(),
                 );
             }
             return Err(format!(
-                "NCryptOpenKey failed (machine=0x{open_machine:08X}, user=0x{open_user:08X})"
+                "NCryptOpenKey failed (machine=0x{open_machine:08X}, user=0x{open_user_err:08X})"
             ));
         }
 
-        // 3. Create machine-wide non-exportable key when permitted
+        // 3. Create machine-wide non-exportable key when permitted.
+        // Note: on Windows KSP, NCryptCreatePersistedKey can return 0 for non-admins and defer the
+        // access-denied error (0x80090010 / NTE_PERM) until NCryptFinalizeKey writes the key file.
         let create_machine = unsafe {
             NCryptCreatePersistedKey(
                 prov,
@@ -189,33 +228,78 @@ mod win_impl {
                 NCRYPT_MACHINE_KEY_FLAG,
             )
         };
-        if create_machine == 0 && key != 0 {
-            return finalize_new_key(prov, key);
-        }
+        let machine_err: i32 = if create_machine == 0 && key != 0 {
+            match finalize_new_key(key) {
+                FinalizeResult::Ok => return Ok((prov, key)),
+                FinalizeResult::AccessDenied(st) | FinalizeResult::Exists(st) => st,
+                FinalizeResult::Err { step, status } => {
+                    unsafe { NCryptFreeObject(prov) };
+                    return Err(format!("{step} failed: 0x{status:08X}"));
+                }
+            }
+        } else {
+            if key != 0 {
+                unsafe { NCryptFreeObject(key) };
+            }
+            if is_access_denied(create_machine) || create_machine == NTE_EXISTS {
+                create_machine
+            } else {
+                unsafe { NCryptFreeObject(prov) };
+                return Err(format!("NCryptCreatePersistedKey failed: 0x{create_machine:08X}"));
+            }
+        };
 
         // 4. Fallback for standard non-admin Windows users: create per-user non-exportable CNG key.
         // Still non-exportable in Windows CNG and still sealed with DPAPI CRYPTPROTECT_LOCAL_MACHINE.
-        if create_machine == NTE_PERM {
-            let mut new_user_key: NCRYPT_KEY_HANDLE = 0;
-            let create_user = unsafe {
-                NCryptCreatePersistedKey(
-                    prov,
-                    &mut new_user_key,
-                    NCRYPT_ECDSA_P256_ALGORITHM,
-                    key_name.as_ptr(),
-                    0,
-                    0,
-                )
-            };
-            if create_user == 0 && new_user_key != 0 {
-                return finalize_new_key(prov, new_user_key);
+        let mut new_user_key: NCRYPT_KEY_HANDLE = 0;
+        let create_user = unsafe {
+            NCryptCreatePersistedKey(
+                prov,
+                &mut new_user_key,
+                NCRYPT_ECDSA_P256_ALGORITHM,
+                key_name.as_ptr(),
+                0,
+                0,
+            )
+        };
+        if create_user == 0 && new_user_key != 0 {
+            match finalize_new_key(new_user_key) {
+                FinalizeResult::Ok => return Ok((prov, new_user_key)),
+                FinalizeResult::Exists(st) => {
+                    if let Ok(existing_user_key) = try_open_user_key(prov, &key_name) {
+                        return Ok((prov, existing_user_key));
+                    }
+                    unsafe { NCryptFreeObject(prov) };
+                    return Err(format!(
+                        "NCryptFinalizeKey (user fallback) exists but open failed: machine=0x{machine_err:08X}, user=0x{st:08X}"
+                    ));
+                }
+                FinalizeResult::AccessDenied(st) => {
+                    unsafe { NCryptFreeObject(prov) };
+                    return Err(format!(
+                        "NCryptFinalizeKey access denied (machine=0x{machine_err:08X}, user=0x{st:08X}). Please check Windows key permissions or run once as Administrator."
+                    ));
+                }
+                FinalizeResult::Err { step, status } => {
+                    unsafe { NCryptFreeObject(prov) };
+                    return Err(format!(
+                        "{step} (user fallback) failed: 0x{status:08X} (machine=0x{machine_err:08X})"
+                    ));
+                }
             }
-            unsafe { NCryptFreeObject(prov) };
-            return Err(format!("NCryptCreatePersistedKey (user fallback) failed: 0x{create_user:08X}"));
         }
-
+        if new_user_key != 0 {
+            unsafe { NCryptFreeObject(new_user_key) };
+        }
+        if create_user == NTE_EXISTS {
+            if let Ok(existing_user_key) = try_open_user_key(prov, &key_name) {
+                return Ok((prov, existing_user_key));
+            }
+        }
         unsafe { NCryptFreeObject(prov) };
-        Err(format!("NCryptCreatePersistedKey failed: 0x{create_machine:08X}"))
+        Err(format!(
+            "NCryptCreatePersistedKey (user fallback) failed: 0x{create_user:08X} (machine=0x{machine_err:08X})"
+        ))
     }
 
     pub fn ensure_device_public_key() -> Result<Vec<u8>, String> {
