@@ -16,6 +16,8 @@ import {
   closeAndReconcileShift,
   collectCustomerPayment,
   computeAccountBalanceMinor,
+  countBankAccountReferences,
+  deleteOrDeactivateBankAccount,
   deleteOrDeactivateCashVault,
   deleteOrDeactivateSupplier,
   findAccountByCode,
@@ -32,13 +34,16 @@ import {
   reverseJournalEntry,
   toggleBankAccountStatus,
   toggleCashboxShift,
+  updateBankAccount,
   updateCashVault,
   updateEmployeeSecurity,
   updateExchangeRate,
   updateSupplierDetails,
 } from '../../store/erpStore';
+import { formatBankAppLabel, getBankAppTypeLabel } from '../../store/auditReportsHelper';
 import { getPaymentMethodLabel } from '../../store/paymentsHelper';
-import { Cashbox, ErpModuleId, ErpState, Language, PermissionId, RoleId, Supplier } from '../../types/erp';
+import { BankAccount, BankPaymentAppType, Cashbox, ErpModuleId, ErpState, Language, PermissionId, RoleId, Supplier } from '../../types/erp';
+import { FormField } from './FormField';
 import { NewStockEntryView } from './NewStockEntryView';
 import { PrintDocumentFooter, PrintDocumentHeader } from './PrintDocumentFrame';
 
@@ -975,8 +980,22 @@ export function CashboxesView({
   );
 }
 
-export function BanksView({ state, language, orgId, branchId, actor, onUpdateState }: SharedProps) {
+export function BanksView({
+  state,
+  language,
+  orgId,
+  branchId,
+  actor,
+  permissions,
+  isSystemAdmin = false,
+  onUpdateState,
+}: SharedProps) {
   const isAr = language === 'ar';
+  const permArray = permissions ? Array.from(permissions) : [];
+  const canEdit = isSystemAdmin || !permissions || permissions.has('banks.edit');
+  const canDeactivate = isSystemAdmin || !permissions || permissions.has('banks.deactivate');
+  const canDelete = isSystemAdmin || !permissions || permissions.has('banks.delete');
+
   const banks = state.banks.filter((b) => b.orgId === orgId);
   const bankGl = findAccountByCode(state, orgId, '1020');
   const bankBal = computeAccountBalanceMinor(state, bankGl).netMinor;
@@ -986,92 +1005,496 @@ export function BanksView({ state, language, orgId, branchId, actor, onUpdateSta
   ];
   const [rateDraft, setRateDraft] = useState<Record<string, string>>({});
   const [trfDir, setTrfDir] = useState<'cash_to_bank' | 'bank_to_cash'>('cash_to_bank');
+  const [trfBankId, setTrfBankId] = useState('');
   const [trfAmount, setTrfAmount] = useState('');
+  const [trfRef, setTrfRef] = useState('');
   const [trfNote, setTrfNote] = useState('');
+
+  // Add form state
   const [bankName, setBankName] = useState('');
+  const [acctHolder, setAcctHolder] = useState('');
   const [acctNo, setAcctNo] = useState('');
+  const [appType, setAppType] = useState<BankPaymentAppType>('bankak');
+  const [acctDesc, setAcctDesc] = useState('');
   const [acctCur, setAcctCur] = useState<'SDG' | 'USD' | 'SAR'>('SDG');
+
+  // Edit modal state
+  const [editingBank, setEditingBank] = useState<BankAccount | null>(null);
+  const [editDraft, setEditDraft] = useState<{
+    bankName: string;
+    accountHolderName: string;
+    accountNumber: string;
+    paymentAppType: BankPaymentAppType;
+    description: string;
+    currency: 'SDG' | 'USD' | 'SAR';
+    isActive: boolean;
+  }>({
+    bankName: '',
+    accountHolderName: '',
+    accountNumber: '',
+    paymentAppType: 'bank',
+    description: '',
+    currency: 'SDG',
+    isActive: true,
+  });
+
+  // Delete / Archive confirmation modal
+  const [confirmBank, setConfirmBank] = useState<BankAccount | null>(null);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
   const treasuryVouchers = (state.vouchers ?? []).filter(
-    (v) => v.orgId === orgId && (v.type === 'cash_to_bank' || v.type === 'bank_to_cash')
+    (v) => v.orgId === orgId && (v.type === 'cash_to_bank' || v.type === 'bank_to_cash'),
   );
+  const activeBanks = banks.filter((b) => b.isActive !== false);
+
+  const openEdit = (b: BankAccount) => {
+    setEditingBank(b);
+    setEditDraft({
+      bankName: b.bankName,
+      accountHolderName: b.accountHolderName ?? '',
+      accountNumber: b.accountNumber,
+      paymentAppType: b.paymentAppType ?? 'bank',
+      description: b.description ?? '',
+      currency: b.currency,
+      isActive: b.isActive !== false,
+    });
+    setMsg(null);
+  };
+
+  const confirmRefs = confirmBank ? countBankAccountReferences(state, orgId, confirmBank.id) : null;
 
   return (
     <div className="space-y-5">
+      {/* Add Bank / Payment App Form */}
       <form
         onSubmit={async (e) => {
           e.preventDefault();
-          const res = await addBankAccount(state, { orgId, branchId, actor, bankName, accountNumber: acctNo, currency: acctCur });
-          if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
+          const res = await addBankAccount(state, {
+            orgId,
+            branchId,
+            actor,
+            bankName,
+            accountNumber: acctNo,
+            accountHolderName: acctHolder,
+            paymentAppType: appType,
+            description: acctDesc,
+            currency: acctCur,
+          });
+          if (!res.ok) {
+            setMsg({ ok: false, text: res.error });
+            return;
+          }
           onUpdateState(res.state);
-          setBankName(''); setAcctNo('');
-          setMsg({ ok: true, text: isAr ? 'تمت إضافة الحساب البنكي.' : 'Bank account added.' });
+          setBankName('');
+          setAcctHolder('');
+          setAcctNo('');
+          setAcctDesc('');
+          setMsg({ ok: true, text: isAr ? 'تمت إضافة الحساب البنكي / تطبيق الدفع بنجاح.' : 'Bank account / payment app added.' });
         }}
-        className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs"
+        className="surface-panel rounded-lg p-5 space-y-4 text-xs"
       >
-        <input required value={bankName} onChange={(e) => setBankName(e.target.value)} placeholder={isAr ? 'اسم البنك *' : 'Bank Name *'} className="h-9 px-3 flex-1 min-w-[160px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
-        <input required value={acctNo} onChange={(e) => setAcctNo(e.target.value)} placeholder={isAr ? 'رقم الحساب *' : 'Account No *'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-        <select value={acctCur} onChange={(e) => setAcctCur(e.target.value as 'SDG' | 'USD' | 'SAR')} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
-          <option value="SDG">SDG</option>
-          <option value="USD">USD</option>
-          <option value="SAR">SAR</option>
-        </select>
-        <button type="submit" className="h-9 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
-          {isAr ? 'إضافة حساب' : 'Add Account'}
-        </button>
+        <div className="border-b border-[var(--border-hairline)] pb-2">
+          <h3 className="text-sm font-bold">{isAr ? 'إضافة حساب بنكي أو تطبيق دفع' : 'Add Bank Account or Payment App'}</h3>
+          <p className="text-[11px] text-[var(--text-muted)]">
+            {isAr
+              ? 'أدخل اسم التطبيق (مثل بنكك أو أوكاش) واسم صاحب الحساب بدقة لتظهر في جميع التقارير المالية.'
+              : 'Enter the exact app/bank name and account holder name so reports display accurate payment records.'}
+          </p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+          <FormField id="bk-type" label={isAr ? 'نوع الحساب / تطبيق الدفع' : 'Payment App Type'} required>
+            <select
+              id="bk-type"
+              value={appType}
+              onChange={(e) => setAppType(e.target.value as BankPaymentAppType)}
+              className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+            >
+              <option value="bankak">{isAr ? 'بنكك (Bankak)' : 'Bankak'}</option>
+              <option value="ocash">{isAr ? 'أوكاش (O-Cash)' : 'O-Cash'}</option>
+              <option value="bank">{isAr ? 'حساب بنكي تقليدي' : 'Bank Account'}</option>
+              <option value="custom">{isAr ? 'تطبيق دفع آخر' : 'Custom Payment App'}</option>
+            </select>
+          </FormField>
+          <FormField id="bk-name" label={isAr ? 'اسم البنك / التطبيق' : 'Bank / App Name'} required>
+            <input
+              id="bk-name"
+              required
+              value={bankName}
+              onChange={(e) => setBankName(e.target.value)}
+              placeholder={isAr ? 'مثال: بنكك — بنك الخرطوم' : 'e.g. Bankak — Bank of Khartoum'}
+              className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+            />
+          </FormField>
+          <FormField id="bk-holder" label={isAr ? 'اسم صاحب الحساب' : 'Account Holder Name'} hint={isAr ? 'يظهر في تقارير التدقيق والمطابقة' : 'Shown in reconciliation reports'}>
+            <input
+              id="bk-holder"
+              value={acctHolder}
+              onChange={(e) => setAcctHolder(e.target.value)}
+              placeholder={isAr ? 'الاسم الرباعي أو اسم الصيدلية' : 'Registered account holder name'}
+              className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+            />
+          </FormField>
+          <FormField id="bk-no" label={isAr ? 'رقم الحساب / المعرّف' : 'Account No / Wallet ID'} required>
+            <input
+              id="bk-no"
+              required
+              value={acctNo}
+              onChange={(e) => setAcctNo(e.target.value)}
+              placeholder={isAr ? 'مثال: 0123456789' : 'e.g. 0123456789'}
+              className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+              dir="ltr"
+            />
+          </FormField>
+          <FormField id="bk-cur" label={isAr ? 'العملة' : 'Currency'} required>
+            <select
+              id="bk-cur"
+              value={acctCur}
+              onChange={(e) => setAcctCur(e.target.value as 'SDG' | 'USD' | 'SAR')}
+              className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+            >
+              <option value="SDG">SDG — {isAr ? 'جنيه سوداني' : 'Sudanese Pound'}</option>
+              <option value="USD">USD</option>
+              <option value="SAR">SAR</option>
+            </select>
+          </FormField>
+          <FormField id="bk-desc" label={isAr ? 'ملاحظات / وصف الاستخدام' : 'Description / Notes'}>
+            <input
+              id="bk-desc"
+              value={acctDesc}
+              onChange={(e) => setAcctDesc(e.target.value)}
+              placeholder={isAr ? 'مثال: حساب التحصيل الرئيسي للكاشير' : 'e.g. Main POS collection account'}
+              className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+            />
+          </FormField>
+        </div>
+        <div className="flex items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
+          {msg ? (
+            <span className={`font-medium ${msg.ok ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>{msg.text}</span>
+          ) : (
+            <span />
+          )}
+          <button type="submit" className="h-9 px-5 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold flex items-center gap-1.5 cursor-pointer">
+            <Plus className="w-3.5 h-3.5" />
+            {isAr ? 'إضافة الحساب' : 'Add Account'}
+          </button>
+        </div>
       </form>
 
+      {/* Bank Accounts Table */}
       <section className="surface-panel rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex justify-between text-xs">
-          <span className="font-semibold text-sm">{isAr ? 'الحسابات البنكية' : 'Bank Accounts'}</span>
-          <span className="font-mono tabular-nums font-semibold" dir="ltr">GL 1020: {formatMoneyMinor(bankBal)}</span>
+        <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap justify-between items-center gap-2 text-xs">
+          <span className="font-semibold text-sm">
+            {isAr ? `الحسابات البنكية وتطبيقات الدفع (${banks.length})` : `Bank Accounts & Payment Apps (${banks.length})`}
+          </span>
+          <span className="font-mono tabular-nums font-semibold" dir="ltr">
+            GL 1020: {formatMoneyMinor(bankBal)}
+          </span>
         </div>
-        <table className="w-full text-xs border-collapse">
-          <tbody className="divide-y divide-[var(--border-hairline)]">
-            {banks.map((b) => {
-              const active = b.isActive !== false;
-              return (
-                <tr key={b.id}>
-                  <td className="py-3 px-4 font-semibold">{b.bankName}</td>
-                  <td className="py-3 px-4 font-mono text-[var(--text-secondary)]" dir="ltr">{b.accountNumber}</td>
-                  <td className="py-3 px-4 font-mono">{b.currency}</td>
-                  <td className="py-3 px-4">
-                    <span className={`font-semibold ${active ? 'text-[#16A34A]' : 'text-[var(--text-muted)]'}`}>
-                      {active ? (isAr ? 'نشط' : 'Active') : (isAr ? 'غير نشط' : 'Inactive')}
-                    </span>
-                  </td>
-                  <td className="py-3 px-4 text-end">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const res = await toggleBankAccountStatus(state, {
-                          orgId,
-                          branchId,
-                          actor,
-                          bankId: b.id,
-                          isActive: !active,
-                        });
-                        if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
-                        onUpdateState(res.state);
-                        setMsg({
-                          ok: true,
-                          text: active
-                            ? (isAr ? 'تم إيقاف الحساب البنكي ولن يظهر في الدفع الجديد.' : 'Bank account deactivated.')
-                            : (isAr ? 'تم تفعيل الحساب البنكي.' : 'Bank account activated.'),
-                        });
-                      }}
-                      className="h-7 px-2.5 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] text-[11px] font-medium cursor-pointer"
-                    >
-                      {active ? (isAr ? 'إيقاف' : 'Deactivate') : (isAr ? 'تفعيل' : 'Activate')}
-                    </button>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs border-collapse">
+            <thead>
+              <tr className="border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)]/50 text-[var(--text-muted)]">
+                <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'البنك / التطبيق' : 'Bank / App'}</th>
+                <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'صاحب الحساب' : 'Account Holder'}</th>
+                <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'رقم الحساب' : 'Account No'}</th>
+                <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'العملة' : 'Currency'}</th>
+                <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'المعاملات المرتبطة' : 'Linked Tx'}</th>
+                <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الحالة' : 'Status'}</th>
+                <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'إجراءات' : 'Actions'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-hairline)]">
+              {banks.map((b) => {
+                const active = b.isActive !== false;
+                const refs = countBankAccountReferences(state, orgId, b.id);
+                return (
+                  <tr key={b.id} className={!active ? 'opacity-70 bg-[var(--surface-subtle)]/40' : ''}>
+                    <td className="py-3 px-4">
+                      <div className="font-semibold">{formatBankAppLabel(b, null, language)}</div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        {getBankAppTypeLabel(b.paymentAppType, language)}
+                        {b.description ? ` · ${b.description}` : ''}
+                      </div>
+                    </td>
+                    <td className="py-3 px-4 text-[var(--text-secondary)]">{b.accountHolderName || '—'}</td>
+                    <td className="py-3 px-4 font-mono text-[var(--text-secondary)]" dir="ltr">{b.accountNumber}</td>
+                    <td className="py-3 px-4 font-mono">{b.currency}</td>
+                    <td className="py-3 px-4 font-mono tabular-nums">{refs.total}</td>
+                    <td className="py-3 px-4">
+                      <span className={`font-semibold ${active ? 'text-[#16A34A]' : 'text-[var(--text-muted)]'}`}>
+                        {active ? (isAr ? 'نشط' : 'Active') : (isAr ? 'مؤرشف / معطل' : 'Archived')}
+                      </span>
+                    </td>
+                    <td className="py-3 px-4 text-end whitespace-nowrap space-x-1.5 rtl:space-x-reverse">
+                      {canEdit && (
+                        <button
+                          type="button"
+                          onClick={() => openEdit(b)}
+                          className="h-7 px-2 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          {isAr ? 'تعديل' : 'Edit'}
+                        </button>
+                      )}
+                      {canDeactivate && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await toggleBankAccountStatus(state, {
+                              orgId,
+                              branchId,
+                              actor,
+                              bankId: b.id,
+                              isActive: !active,
+                              callerPermissions: permArray,
+                              isSystemAdmin,
+                            });
+                            if (!res.ok) {
+                              setMsg({ ok: false, text: res.error });
+                              return;
+                            }
+                            onUpdateState(res.state);
+                            setMsg({
+                              ok: true,
+                              text: active
+                                ? isAr
+                                  ? 'تم تعطيل/أرشفة الحساب ولن يظهر في المدفوعات الجديدة مع بقاء التاريخ محفوظاً.'
+                                  : 'Bank account archived. Historical transactions preserved.'
+                                : isAr
+                                  ? 'تم إعادة تفعيل الحساب البنكي.'
+                                  : 'Bank account reactivated.',
+                            });
+                          }}
+                          className="h-7 px-2 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-subtle)] inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer"
+                        >
+                          <Archive className="w-3 h-3" />
+                          {active ? (isAr ? 'أرشفة' : 'Archive') : (isAr ? 'تفعيل' : 'Activate')}
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => { setConfirmBank(b); setMsg(null); }}
+                          className="h-7 px-2 rounded border border-[#DC2626]/35 text-[#DC2626] hover:bg-[#DC2626]/10 inline-flex items-center gap-1 text-[11px] font-medium cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          {isAr ? 'حذف' : 'Delete'}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       </section>
 
+      {/* Edit Bank Modal */}
+      {editingBank && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const res = await updateBankAccount(state, {
+                orgId,
+                branchId,
+                actor,
+                bankId: editingBank.id,
+                ...editDraft,
+                callerPermissions: permArray,
+                isSystemAdmin,
+              });
+              if (!res.ok) {
+                setMsg({ ok: false, text: res.error });
+                return;
+              }
+              onUpdateState(res.state);
+              setEditingBank(null);
+              setMsg({ ok: true, text: isAr ? 'تم تحديث بيانات الحساب البنكي وتسجيل العملية في سجل التدقيق.' : 'Bank account updated and logged.' });
+            }}
+            className="surface-panel rounded-xl max-w-lg w-full p-5 space-y-4 text-xs"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-2.5">
+              <h3 className="text-sm font-bold">{isAr ? 'تعديل بيانات الحساب البنكي' : 'Edit Bank Account'}</h3>
+              <button type="button" onClick={() => setEditingBank(null)} className="p-1 rounded hover:bg-[var(--surface-subtle)] cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <FormField label={isAr ? 'نوع الحساب / التطبيق' : 'Payment App Type'} required>
+                <select
+                  value={editDraft.paymentAppType}
+                  onChange={(e) => setEditDraft({ ...editDraft, paymentAppType: e.target.value as BankPaymentAppType })}
+                  className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+                >
+                  <option value="bankak">{isAr ? 'بنكك (Bankak)' : 'Bankak'}</option>
+                  <option value="ocash">{isAr ? 'أوكاش (O-Cash)' : 'O-Cash'}</option>
+                  <option value="bank">{isAr ? 'حساب بنكي' : 'Bank Account'}</option>
+                  <option value="custom">{isAr ? 'تطبيق دفع آخر' : 'Custom App'}</option>
+                </select>
+              </FormField>
+              <FormField label={isAr ? 'اسم البنك / التطبيق' : 'Bank / App Name'} required>
+                <input
+                  required
+                  value={editDraft.bankName}
+                  onChange={(e) => setEditDraft({ ...editDraft, bankName: e.target.value })}
+                  className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+                />
+              </FormField>
+              <FormField label={isAr ? 'اسم صاحب الحساب' : 'Account Holder Name'}>
+                <input
+                  value={editDraft.accountHolderName}
+                  onChange={(e) => setEditDraft({ ...editDraft, accountHolderName: e.target.value })}
+                  className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+                />
+              </FormField>
+              <FormField label={isAr ? 'رقم الحساب / المعرّف' : 'Account Number'} required>
+                <input
+                  required
+                  value={editDraft.accountNumber}
+                  onChange={(e) => setEditDraft({ ...editDraft, accountNumber: e.target.value })}
+                  className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono"
+                  dir="ltr"
+                />
+              </FormField>
+              <FormField label={isAr ? 'العملة' : 'Currency'} required>
+                <select
+                  value={editDraft.currency}
+                  onChange={(e) => setEditDraft({ ...editDraft, currency: e.target.value as 'SDG' | 'USD' | 'SAR' })}
+                  className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+                >
+                  <option value="SDG">SDG</option>
+                  <option value="USD">USD</option>
+                  <option value="SAR">SAR</option>
+                </select>
+              </FormField>
+              <FormField label={isAr ? 'الحالة' : 'Status'} required>
+                <select
+                  value={editDraft.isActive ? 'active' : 'inactive'}
+                  onChange={(e) => setEditDraft({ ...editDraft, isActive: e.target.value === 'active' })}
+                  className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+                >
+                  <option value="active">{isAr ? 'نشط' : 'Active'}</option>
+                  <option value="inactive">{isAr ? 'مؤرشف / معطل' : 'Archived / Inactive'}</option>
+                </select>
+              </FormField>
+              <FormField label={isAr ? 'وصف / ملاحظات' : 'Description / Notes'} className="sm:col-span-2">
+                <input
+                  value={editDraft.description}
+                  onChange={(e) => setEditDraft({ ...editDraft, description: e.target.value })}
+                  className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]"
+                />
+              </FormField>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-hairline)]">
+              <button type="button" onClick={() => setEditingBank(null)} className="h-9 px-3 rounded border border-[var(--border-hairline)] cursor-pointer">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button type="submit" className="h-9 px-5 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
+                {isAr ? 'حفظ التعديلات' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Safe Delete / Archive Confirmation Modal */}
+      {confirmBank && confirmRefs && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="surface-panel rounded-xl max-w-md w-full p-5 space-y-4 text-xs">
+            <div className="flex items-start justify-between border-b border-[var(--border-hairline)] pb-2.5">
+              <h3 className="text-sm font-bold text-[#DC2626]">
+                {confirmRefs.total > 0
+                  ? isAr ? 'تعذّر الحذف النهائي — الحساب مرتبط بمعاملات' : 'Cannot Permanently Delete — Linked Transactions'
+                  : isAr ? 'تأكيد حذف الحساب البنكي نهائياً' : 'Confirm Permanent Deletion'}
+              </h3>
+              <button type="button" onClick={() => setConfirmBank(null)} className="p-1 rounded hover:bg-[var(--surface-subtle)] cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2 leading-relaxed">
+              <p>
+                <strong>{formatBankAppLabel(confirmBank, null, language)}</strong>{' '}
+                (<span className="font-mono" dir="ltr">{confirmBank.accountNumber}</span>)
+              </p>
+              {confirmRefs.total > 0 ? (
+                <div className="rounded border border-[#D97706]/40 bg-[#D97706]/10 p-3 text-[#92400E] dark:text-[#FBBF24]">
+                  {isAr
+                    ? `هذا الحساب مرتبط بـ ${confirmRefs.total} معاملة تاريخية (مبيعات: ${confirmRefs.sales}، مشتريات: ${confirmRefs.purchases}، مطالبات: ${confirmRefs.claims}، سندات: ${confirmRefs.vouchers}). للحفاظ على دقة التقارير والمحاسبة يمنع الحذف النهائي، ويمكنك أرشفته/تعطيله بأمان.`
+                    : `Linked to ${confirmRefs.total} historical transaction(s). Permanent delete is blocked to protect accounting integrity; archive/deactivate instead.`}
+                </div>
+              ) : (
+                <p className="text-[var(--text-secondary)]">
+                  {isAr
+                    ? 'لا توجد أي معاملات مرتبطة بهذا الحساب. سيتم حذفه نهائياً مع تسجيل العملية في سجل التدقيق.'
+                    : 'No transactions reference this account. It will be permanently deleted and logged in the audit trail.'}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[var(--border-hairline)]">
+              <button type="button" onClick={() => setConfirmBank(null)} className="h-9 px-3 rounded border border-[var(--border-hairline)] cursor-pointer">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              {confirmRefs.total > 0 ? (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await deleteOrDeactivateBankAccount(state, {
+                      orgId,
+                      branchId,
+                      actor,
+                      bankId: confirmBank.id,
+                      mode: 'deactivate',
+                      callerPermissions: permArray,
+                      isSystemAdmin,
+                    });
+                    if (!res.ok) {
+                      setMsg({ ok: false, text: res.error });
+                      setConfirmBank(null);
+                      return;
+                    }
+                    onUpdateState(res.state);
+                    setConfirmBank(null);
+                    setMsg({ ok: true, text: isAr ? 'تمت أرشفة الحساب البنكي بنجاح مع الحفاظ على السجلات التاريخية.' : 'Bank account archived safely.' });
+                  }}
+                  className="h-9 px-4 rounded bg-[#D97706] text-white font-semibold cursor-pointer"
+                >
+                  {isAr ? 'تعطيل / أرشفة بأمان' : 'Archive Safely'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await deleteOrDeactivateBankAccount(state, {
+                      orgId,
+                      branchId,
+                      actor,
+                      bankId: confirmBank.id,
+                      mode: 'delete',
+                      callerPermissions: permArray,
+                      isSystemAdmin,
+                    });
+                    if (!res.ok) {
+                      setMsg({ ok: false, text: res.error });
+                      setConfirmBank(null);
+                      return;
+                    }
+                    onUpdateState(res.state);
+                    setConfirmBank(null);
+                    setMsg({ ok: true, text: isAr ? 'تم حذف الحساب البنكي غير المرتبط نهائياً.' : 'Unlinked bank account permanently deleted.' });
+                  }}
+                  className="h-9 px-4 rounded bg-[#DC2626] text-white font-semibold cursor-pointer"
+                >
+                  {isAr ? 'تأكيد الحذف النهائي' : 'Confirm Delete'}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cash & Bank Transfer Form */}
       <form
         onSubmit={async (e) => {
           e.preventDefault();
@@ -1080,34 +1503,57 @@ export function BanksView({ state, language, orgId, branchId, actor, onUpdateSta
             branchId,
             actor,
             direction: trfDir,
+            bankId: trfBankId || null,
+            referenceNo: trfRef || null,
             amountMinor: Math.round(Number(trfAmount) * 100),
             note: trfNote,
           });
-          if (!res.ok) { setMsg({ ok: false, text: res.error }); return; }
+          if (!res.ok) {
+            setMsg({ ok: false, text: res.error });
+            return;
+          }
           onUpdateState(res.state);
-          setTrfAmount(''); setTrfNote('');
+          setTrfAmount('');
+          setTrfRef('');
+          setTrfNote('');
           setMsg({ ok: true, text: isAr ? 'تم ترحيل التحويل بين كاش وبنك.' : 'Cash & Bank transfer journal posted.' });
         }}
         className="surface-panel rounded-lg p-5 space-y-3 text-xs"
       >
         <h3 className="text-sm font-semibold">{isAr ? 'تحويل مالي: كاش وبنك (إيداع / سحب)' : 'Cash & Bank Transfer'}</h3>
-        <div className="flex flex-wrap gap-3">
-          <select value={trfDir} onChange={(e) => setTrfDir(e.target.value as 'cash_to_bank' | 'bank_to_cash')} className="h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
-            <option value="cash_to_bank">{isAr ? 'إيداع: كاش → بنك (1010 → 1020)' : 'Deposit: Cash → Bank'}</option>
-            <option value="bank_to_cash">{isAr ? 'سحب: بنك → كاش (1020 → 1010)' : 'Withdraw: Bank → Cash'}</option>
-          </select>
-          <input required type="number" step="0.01" min="0.01" value={trfAmount} onChange={(e) => setTrfAmount(e.target.value)} placeholder={isAr ? 'المبلغ (SDG)' : 'Amount (SDG)'} className="h-9 w-36 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-          <input value={trfNote} onChange={(e) => setTrfNote(e.target.value)} placeholder={isAr ? 'رقم الإيصال البنكي / ملاحظة' : 'Bank slip / note'} className="h-9 flex-1 min-w-[180px] px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+          <FormField label={isAr ? 'نوع التحويل' : 'Direction'} required>
+            <select value={trfDir} onChange={(e) => setTrfDir(e.target.value as 'cash_to_bank' | 'bank_to_cash')} className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+              <option value="cash_to_bank">{isAr ? 'إيداع: كاش ← بنك (1010 → 1020)' : 'Deposit: Cash → Bank'}</option>
+              <option value="bank_to_cash">{isAr ? 'سحب: بنك ← كاش (1020 → 1010)' : 'Withdraw: Bank → Cash'}</option>
+            </select>
+          </FormField>
+          <FormField label={isAr ? 'الحساب البنكي / التطبيق' : 'Bank Account / App'}>
+            <select value={trfBankId} onChange={(e) => setTrfBankId(e.target.value)} className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+              <option value="">{isAr ? 'اختياري' : 'Optional'}</option>
+              {activeBanks.map((b) => (
+                <option key={b.id} value={b.id}>{formatBankAppLabel(b, null, language)}</option>
+              ))}
+            </select>
+          </FormField>
+          <FormField label={isAr ? 'المبلغ (SDG)' : 'Amount (SDG)'} required>
+            <input required type="number" step="0.01" min="0.01" value={trfAmount} onChange={(e) => setTrfAmount(e.target.value)} placeholder="0.00" className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+          </FormField>
+          <FormField label={isAr ? 'رقم الإيصال / المرجع' : 'Slip / Reference No'}>
+            <input value={trfRef} onChange={(e) => setTrfRef(e.target.value)} placeholder={isAr ? 'رقم العملية البنكية' : 'Transaction ref'} className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+          </FormField>
           <button type="submit" className="h-9 px-4 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
             {isAr ? 'ترحيل التحويل' : 'Post Transfer'}
           </button>
         </div>
-        {msg && <div className={`font-medium ${msg.ok ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>{msg.text}</div>}
+        <FormField label={isAr ? 'ملاحظات التحويل' : 'Transfer Notes'}>
+          <input value={trfNote} onChange={(e) => setTrfNote(e.target.value)} placeholder={isAr ? 'تفاصيل إضافية عن التحويل' : 'Additional transfer details'} className="h-9 w-full px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        </FormField>
         {treasuryVouchers.length > 0 && (
           <div className="pt-2 border-t border-[var(--border-hairline)] divide-y divide-[var(--border-hairline)]">
             {treasuryVouchers.slice(0, 5).map((v) => (
               <div key={v.id} className="py-1.5 flex justify-between gap-2 font-mono" dir="ltr">
-                <span>{v.voucherNo} · {v.counterpartyName}</span>
+                <span>{v.voucherNo} · {v.counterpartyName}{v.referenceNo ? ` · #${v.referenceNo}` : ''}</span>
                 <span className="font-semibold">{formatMoneyMinor(v.amountMinor)}</span>
               </div>
             ))}
@@ -1175,11 +1621,17 @@ export function CustomersView({ state, language, orgId, branchId, actor, brandin
 
   return (
     <div className="space-y-4">
-      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
-        <input required value={name} onChange={(e) => setName(e.target.value)} placeholder={isAr ? 'اسم العميل *' : 'Customer Name *'} className="h-9 px-3 flex-1 min-w-[160px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
-        <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={isAr ? 'الهاتف' : 'Phone'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-        <input value={insurance} onChange={(e) => setInsurance(e.target.value)} placeholder={isAr ? 'جهة التأمين' : 'Insurance'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
-        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة' : 'Add'}</button>
+      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end text-xs">
+        <FormField id="cust-name" label={isAr ? 'اسم العميل' : 'Customer Name'} required>
+          <input id="cust-name" required value={name} onChange={(e) => setName(e.target.value)} placeholder={isAr ? 'الاسم الكامل للعميل' : 'Full customer name'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        </FormField>
+        <FormField id="cust-phone" label={isAr ? 'رقم الهاتف' : 'Phone Number'}>
+          <input id="cust-phone" type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={isAr ? 'مثال: 0912345678' : 'e.g. 0912345678'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        </FormField>
+        <FormField id="cust-ins" label={isAr ? 'جهة التأمين / التعاقد' : 'Insurance Provider'}>
+          <input id="cust-ins" value={insurance} onChange={(e) => setInsurance(e.target.value)} placeholder={isAr ? 'مثال: نقدي أو اسم الشركة' : 'e.g. Cash or company name'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        </FormField>
+        <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة عميل' : 'Add Customer'}</button>
       </form>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2">
@@ -1428,9 +1880,13 @@ export function SuppliersView({
 
   return (
     <div className="space-y-4">
-      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 flex flex-wrap gap-3 text-xs">
-        <input required value={name} onChange={(e) => setName(e.target.value)} placeholder={isAr ? 'اسم المورد *' : 'Supplier Name *'} className="h-9 px-3 flex-1 min-w-[200px] rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
-        <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={isAr ? 'الهاتف' : 'Phone'} className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+      <form onSubmit={handleAdd} className="surface-panel rounded-lg p-4 grid grid-cols-1 sm:grid-cols-3 gap-3 items-end text-xs">
+        <FormField id="sup-name" label={isAr ? 'اسم المورد / الشركة' : 'Supplier Name'} required>
+          <input id="sup-name" required value={name} onChange={(e) => setName(e.target.value)} placeholder={isAr ? 'أدخل اسم المورد أو الموزع' : 'Enter supplier or distributor name'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+        </FormField>
+        <FormField id="sup-phone" label={isAr ? 'رقم هاتف المورد' : 'Phone Number'}>
+          <input id="sup-phone" type="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder={isAr ? 'مثال: 0912345678' : 'e.g. 0912345678'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+        </FormField>
         <button type="submit" className="h-9 px-4 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">{isAr ? 'إضافة مورد' : 'Add Supplier'}</button>
       </form>
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">

@@ -11,6 +11,7 @@ const MIGRATION_0003: &str = include_str!("../../migrations/0003_optional_branch
 const MIGRATION_0004: &str = include_str!("../../migrations/0004_medical_contracts.sql");
 const MIGRATION_0005: &str = include_str!("../../migrations/0005_bank_payments_and_optional_rx.sql");
 const MIGRATION_0006: &str = include_str!("../../migrations/0006_admin_initial_setup.sql");
+const MIGRATION_0007: &str = include_str!("../../migrations/0007_bank_metadata_and_audit_indexes.sql");
 
 #[derive(Error, Debug)]
 pub enum DbError {
@@ -88,6 +89,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), DbError> {
         (4, "0004_medical_contracts", MIGRATION_0004),
         (5, "0005_bank_payments_and_optional_rx", MIGRATION_0005),
         (6, "0006_admin_initial_setup", MIGRATION_0006),
+        (7, "0007_bank_metadata_and_audit_indexes", MIGRATION_0007),
     ];
 
     for (version, name, sql) in migrations {

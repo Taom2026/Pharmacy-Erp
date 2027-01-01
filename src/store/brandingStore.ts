@@ -6,7 +6,9 @@ import { Language, Organization, RoleId, Theme } from '../types/erp';
  */
 export const SYSTEM_BRAND = Object.freeze({
   name: 'TOM Pharmacy ERP',
-  version: '0.4.9',
+  version: '1.0.0',
+  releaseType: 'Official Stable Release',
+  releaseChannel: 'Production',
 } as const);
 
 export const NEUTRAL_APP_NAME_AR = 'نظام إدارة الصيدليات';
@@ -76,7 +78,7 @@ export const ALLOWED_LOGO_MIMES = new Set([
   'image/gif',
 ]);
 
-export const LOGIN_BACKDROP_URL = `${import.meta.env?.BASE_URL ?? '/'}src/assets/images/pharmacy_login_backdrop_1798139557391.jpg`;
+export const LOGIN_BACKDROP_URL = `${import.meta.env?.BASE_URL ?? '/'}assets/images/pharmacy_login_backdrop_1798139557391.jpg`;
 
 export const ACCENT_PRESETS: AccentPalette[] = [
   {

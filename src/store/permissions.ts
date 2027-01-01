@@ -74,6 +74,9 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   { id: 'banks.view', group: 'banks', groupLabelAr: 'الحسابات البنكية', groupLabelEn: 'Bank Accounts', labelAr: 'عرض أرصدة البنوك', labelEn: 'View bank balances' },
   { id: 'banks.transact', group: 'banks', groupLabelAr: 'الحسابات البنكية', groupLabelEn: 'Bank Accounts', labelAr: 'تسجيل حركات بنكية', labelEn: 'Record bank transactions' },
   { id: 'banks.settle', group: 'banks', groupLabelAr: 'الحسابات البنكية', groupLabelEn: 'Bank Accounts', labelAr: 'إدارة التسويات البنكية', labelEn: 'Manage bank settlements' },
+  { id: 'banks.edit', group: 'banks', groupLabelAr: 'الحسابات البنكية', groupLabelEn: 'Bank Accounts', labelAr: 'تعديل الحسابات البنكية وتطبيقات الدفع', labelEn: 'Edit bank accounts & payment apps' },
+  { id: 'banks.deactivate', group: 'banks', groupLabelAr: 'الحسابات البنكية', groupLabelEn: 'Bank Accounts', labelAr: 'إيقاف أو أرشفة الحسابات البنكية', labelEn: 'Deactivate/archive bank accounts' },
+  { id: 'banks.delete', group: 'banks', groupLabelAr: 'الحسابات البنكية', groupLabelEn: 'Bank Accounts', labelAr: 'حذف الحسابات البنكية غير المرتبطة بحركات', labelEn: 'Delete unlinked bank accounts' },
 
   // Employees & Reports
   { id: 'employees.view', group: 'employees', groupLabelAr: 'الموظفون', groupLabelEn: 'Employees', labelAr: 'عرض الموظفين', labelEn: 'View employees' },
@@ -82,6 +85,8 @@ export const PERMISSION_CATALOG: PermissionDefinition[] = [
   { id: 'reports.view', group: 'reports', groupLabelAr: 'التقارير', groupLabelEn: 'Reports', labelAr: 'عرض التقارير التشغيلية', labelEn: 'View reports' },
   { id: 'reports.export', group: 'reports', groupLabelAr: 'التقارير', groupLabelEn: 'Reports', labelAr: 'تصدير التقارير', labelEn: 'Export reports' },
   { id: 'reports.view_financial', group: 'reports', groupLabelAr: 'التقارير', groupLabelEn: 'Reports', labelAr: 'الوصول للتقارير المالية', labelEn: 'Access financial reports' },
+  { id: 'reports.audit_period', group: 'reports', groupLabelAr: 'التقارير', groupLabelEn: 'Reports', labelAr: 'التدقيق الشهري والسنوي للمبيعات والمشتريات', labelEn: 'Perform monthly & annual sales/purchases audits' },
+  { id: 'reports.view_employee_tx', group: 'reports', groupLabelAr: 'التقارير', groupLabelEn: 'Reports', labelAr: 'عرض تفاصيل معاملات الموظفين', labelEn: 'View detailed employee transactions' },
 
   // Branches, Settings & Security
   { id: 'branches.manage', group: 'branches', groupLabelAr: 'الفروع', groupLabelEn: 'Branches', labelAr: 'إدارة الفروع', labelEn: 'Manage branches' },
@@ -120,7 +125,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
     'prescriptions.view', 'prescriptions.dispense',
     'cashboxes.view', 'cashboxes.transact', 'cashboxes.settle',
     'employees.view',
-    'reports.view', 'reports.export',
+    'reports.view', 'reports.export', 'reports.audit_period', 'reports.view_employee_tx',
     'contracts.view', 'contracts.invoice', 'contracts.submit_claims', 'contracts.view_ledger', 'contracts.export_reports',
   ],
   pharmacist: [
@@ -150,8 +155,8 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
     'customers.view', 'suppliers.view',
     'accounting.view', 'accounting.create_journal', 'accounting.edit_journal', 'accounting.view_statements',
     'cashboxes.view', 'cashboxes.transact', 'cashboxes.settle',
-    'banks.view', 'banks.transact', 'banks.settle',
-    'reports.view', 'reports.export', 'reports.view_financial',
+    'banks.view', 'banks.transact', 'banks.settle', 'banks.edit', 'banks.deactivate',
+    'reports.view', 'reports.export', 'reports.view_financial', 'reports.audit_period', 'reports.view_employee_tx',
     'contracts.view', 'contracts.submit_claims', 'contracts.record_payments', 'contracts.view_ledger', 'contracts.export_reports',
   ],
   inventory_manager: [
@@ -172,7 +177,7 @@ export const ROLE_DEFAULT_PERMISSIONS: Record<RoleId, PermissionId[]> = {
     'accounting.view', 'accounting.view_statements',
     'cashboxes.view', 'banks.view',
     'employees.view',
-    'reports.view', 'reports.export', 'reports.view_financial',
+    'reports.view', 'reports.export', 'reports.view_financial', 'reports.audit_period', 'reports.view_employee_tx',
     'security.audit_log',
     'contracts.view', 'contracts.view_ledger', 'contracts.export_reports',
   ],

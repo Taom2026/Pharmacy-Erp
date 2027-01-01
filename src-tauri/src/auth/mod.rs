@@ -534,8 +534,24 @@ pub fn auth_complete_initial_setup(
     let mut conn = db.conn.lock().map_err(|_| "Database error".to_string())?;
     let tx = conn.transaction().map_err(|_| "Database transaction error".to_string())?;
 
+    let mut rl = load_rate_limit(&tx);
+    let now_secs = Utc::now().timestamp();
+    if let Some(until) = rl.locked_until_epoch_secs {
+        if now_secs < until {
+            let wait = until - now_secs;
+            return Ok(AdminAuthResultDto {
+                ok: false,
+                locked: true,
+                retry_after_secs: wait,
+                account: None,
+                error_ar: Some(format!("تم قفل التحقق مؤقتاً. حاول بعد {wait} ثانية.")),
+                error_en: Some(format!("Verification temporarily locked. Try again in {wait}s.")),
+            });
+        }
+    }
+
     let row = tx.query_row(
-        "SELECT id, username, display_name, password_hash, salt_hex, iterations, default_org_id, is_active
+        "SELECT id, username, display_name, password_hash, salt_hex, iterations, default_org_id, is_active, initial_setup_completed
          FROM system_admins WHERE id = ?1",
         params![admin_id],
         |r| {
@@ -548,10 +564,11 @@ pub fn auth_complete_initial_setup(
                 r.get::<_, u32>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, i64>(7)? == 1,
+                r.get::<_, i64>(8)? == 1,
             ))
         },
     );
-    let Ok((id, curr_user, curr_display, curr_hash, curr_salt, curr_iters, org_id, is_active)) = row
+    let Ok((id, curr_user, curr_display, curr_hash, curr_salt, curr_iters, org_id, is_active, already_completed)) = row
     else {
         return Ok(AdminAuthResultDto {
             ok: false,
@@ -572,17 +589,41 @@ pub fn auth_complete_initial_setup(
             error_en: Some("Administrator account is inactive.".to_string()),
         });
     }
-
-    if !verify_pbkdf2_hex(&current_password, &curr_salt, &curr_hash, curr_iters) {
+    if already_completed {
         return Ok(AdminAuthResultDto {
             ok: false,
             locked: false,
             retry_after_secs: 0,
             account: None,
+            error_ar: Some("تم إكمال الإعداد الأولي لحساب مدير النظام مسبقاً. استخدم إعدادات الحساب لتعديل البيانات.".to_string()),
+            error_en: Some("Initial administrator setup has already been completed. Use Account Settings to update credentials.".to_string()),
+        });
+    }
+
+    if !verify_pbkdf2_hex(&current_password, &curr_salt, &curr_hash, curr_iters) {
+        rl.failed_attempts = rl.failed_attempts.saturating_add(1);
+        if rl.failed_attempts >= MAX_FAILED_LOGINS {
+            let step = (rl.failed_attempts - MAX_FAILED_LOGINS).min(5);
+            let wait = (BASE_LOCK_SECS * (1i64 << step)).min(MAX_LOCK_SECS);
+            rl.locked_until_epoch_secs = Some(now_secs + wait);
+        }
+        save_rate_limit(&tx, &rl);
+        let _ = tx.commit();
+        return Ok(AdminAuthResultDto {
+            ok: false,
+            locked: rl.locked_until_epoch_secs.map(|u| now_secs < u).unwrap_or(false),
+            retry_after_secs: rl
+                .locked_until_epoch_secs
+                .map(|u| (u - now_secs).max(0))
+                .unwrap_or(0),
+            account: None,
             error_ar: Some("كلمة المرور الحالية غير صحيحة.".to_string()),
             error_en: Some("Current password is incorrect.".to_string()),
         });
     }
+    rl.failed_attempts = 0;
+    rl.locked_until_epoch_secs = None;
+    save_rate_limit(&tx, &rl);
 
     if clean_new_user == curr_user.to_ascii_lowercase() || clean_new_user == "admin" {
         return Ok(AdminAuthResultDto {
@@ -710,6 +751,22 @@ pub fn auth_update_admin_credentials(
     let mut conn = db.conn.lock().map_err(|_| "Database error".to_string())?;
     let tx = conn.transaction().map_err(|_| "Database transaction error".to_string())?;
 
+    let mut rl = load_rate_limit(&tx);
+    let now_secs = Utc::now().timestamp();
+    if let Some(until) = rl.locked_until_epoch_secs {
+        if now_secs < until {
+            let wait = until - now_secs;
+            return Ok(AdminAuthResultDto {
+                ok: false,
+                locked: true,
+                retry_after_secs: wait,
+                account: None,
+                error_ar: Some(format!("تم قفل التحقق مؤقتاً. حاول بعد {wait} ثانية.")),
+                error_en: Some(format!("Verification temporarily locked. Try again in {wait}s.")),
+            });
+        }
+    }
+
     let row = tx.query_row(
         "SELECT id, username, display_name, password_hash, salt_hex, iterations, default_org_id
          FROM system_admins WHERE id = ?1 AND is_active = 1",
@@ -738,15 +795,29 @@ pub fn auth_update_admin_credentials(
     };
 
     if !verify_pbkdf2_hex(&current_password, &curr_salt, &curr_hash, curr_iters) {
+        rl.failed_attempts = rl.failed_attempts.saturating_add(1);
+        if rl.failed_attempts >= MAX_FAILED_LOGINS {
+            let step = (rl.failed_attempts - MAX_FAILED_LOGINS).min(5);
+            let wait = (BASE_LOCK_SECS * (1i64 << step)).min(MAX_LOCK_SECS);
+            rl.locked_until_epoch_secs = Some(now_secs + wait);
+        }
+        save_rate_limit(&tx, &rl);
+        let _ = tx.commit();
         return Ok(AdminAuthResultDto {
             ok: false,
-            locked: false,
-            retry_after_secs: 0,
+            locked: rl.locked_until_epoch_secs.map(|u| now_secs < u).unwrap_or(false),
+            retry_after_secs: rl
+                .locked_until_epoch_secs
+                .map(|u| (u - now_secs).max(0))
+                .unwrap_or(0),
             account: None,
             error_ar: Some("كلمة المرور الحالية غير صحيحة.".to_string()),
             error_en: Some("Current password is incorrect.".to_string()),
         });
     }
+    rl.failed_attempts = 0;
+    rl.locked_until_epoch_secs = None;
+    save_rate_limit(&tx, &rl);
 
     let next_user = if let Some(raw) = new_username.filter(|s| !s.trim().is_empty()) {
         let u = raw.trim().to_ascii_lowercase();

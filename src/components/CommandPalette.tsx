@@ -126,14 +126,18 @@ export function CommandPalette({
         icon: 'action',
         onSelect: () => { onToggleTheme(); onClose(); },
       },
-      {
-        id: 'act-net',
-        group: isAr ? 'إجراءات سريعة' : 'Quick Actions',
-        title: isOnline ? (isAr ? 'محاكاة انقطاع الإنترنت' : 'Simulate Offline Mode') : (isAr ? 'استعادة الاتصال' : 'Reconnect Online'),
-        subtitle: isOnline ? 'Online → Offline' : 'Offline → Online',
-        icon: 'action',
-        onSelect: () => { onToggleOnline(); onClose(); },
-      },
+      ...(import.meta.env.DEV
+        ? [
+            {
+              id: 'act-net',
+              group: isAr ? 'إجراءات سريعة' : 'Quick Actions',
+              title: isOnline ? (isAr ? 'محاكاة انقطاع الإنترنت' : 'Simulate Offline Mode') : (isAr ? 'استعادة الاتصال' : 'Reconnect Online'),
+              subtitle: isOnline ? 'Online → Offline' : 'Offline → Online',
+              icon: 'action' as const,
+              onSelect: () => { onToggleOnline(); onClose(); },
+            },
+          ]
+        : []),
       {
         id: 'act-docs',
         group: isAr ? 'إجراءات سريعة' : 'Quick Actions',

@@ -5,6 +5,7 @@ import {
   Calendar,
   CheckCircle2,
   Download,
+  FileText,
   Minus,
   Pencil,
   Plus,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import { BarcodeLabelModal } from '../BarcodeLabelModal';
 import { EditExpiryModal } from './EditExpiryModal';
+import { FormField } from './FormField';
 import { ReceiptPreview } from './ReceiptPreview';
 import { formatMoneyMinor, generateCsvDownload } from '../../bridge/desktopBridge';
 import { ERP_MODULES } from '../../data/architectureData';
@@ -286,1521 +288,8 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
   );
 }
 
-export function PosSalesView({
-  state,
-  language,
-  orgId,
-  branchId,
-  actor,
-  permissions,
-  isSystemAdmin,
-  branding,
-  onUpdateState,
-  onNavigate,
-}: SharedErpProps) {
-  const isAr = language === 'ar';
-  const canInvoiceContract = Boolean(isSystemAdmin || !permissions || permissions.has('contracts.invoice'));
-  const canOverrideContract = Boolean(isSystemAdmin || permissions?.has('contracts.override'));
-  const canAddProducts = Boolean(isSystemAdmin || permissions?.has('products.add'));
+export { PosSalesView } from './PosSalesView';
 
-  const [hardwareSettings, setHardwareSettings] = useState<HardwareSettings>(() => loadHardwareSettings());
-  const [scannerEnabled, setScannerEnabled] = useState<boolean>(() => loadHardwareSettings().scanner.enabledByDefault);
-  const [lastScanBadge, setLastScanBadge] = useState<{ barcode: string; status: 'ok' | 'err'; label: string } | null>(null);
-  const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
-  const [linkTargetProductId, setLinkTargetProductId] = useState<string>('');
-  const [printStatus, setPrintStatus] = useState<{ ok: boolean; text: string } | null>(null);
-  const [isPrinting, setIsPrinting] = useState(false);
-  const [lastReceiptIsReprint, setLastReceiptIsReprint] = useState(false);
-  const [lastReceiptPrintedOnce, setLastReceiptPrintedOnce] = useState(false);
-  const [lastReceiptPaidOverride, setLastReceiptPaidOverride] = useState<number | undefined>(undefined);
-
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const scannerDetectorRef = useRef(new ScannerKeystrokeDetector());
-
-  const [query, setQuery] = useState('');
-  const [cart, setCart] = useState<{ productId: string; qty: number }[]>([]);
-  const [customerId, setCustomerId] = useState<string>('');
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'bank' | 'credit'>('cash');
-  const [selectedBankId, setSelectedBankId] = useState<string>('');
-  const [bankReferenceNo, setBankReferenceNo] = useState<string>('');
-  const [mixedMode, setMixedMode] = useState<boolean>(false);
-  const [splitRows, setSplitRows] = useState<{ id: string; method: 'cash' | 'bank' | 'credit'; bankId: string; amount: string; ref: string }[]>([]);
-  const [tenderedCash, setTenderedCash] = useState<string>('');
-  const [receiptQuery, setReceiptQuery] = useState<string>('');
-  const [error, setError] = useState<string | null>(null);
-  const [lastReceipt, setLastReceipt] = useState<SaleInvoice | null>(null);
-
-  // Medical Contract Invoice state (zero hardcoded percentages or limits — all loaded from DB/state)
-  const [invoiceType, setInvoiceType] = useState<'cash' | 'medical_contract'>('cash');
-  const [discountInput, setDiscountInput] = useState<string>('');
-  const [selectedInstId, setSelectedInstId] = useState<string>('');
-  const [beneficiaryCode, setBeneficiaryCode] = useState<string>('');
-  const [beneficiaryName, setBeneficiaryName] = useState<string>('');
-  const [beneficiaryType, setBeneficiaryType] = useState<BeneficiaryType>('employee');
-  const [relationship, setRelationship] = useState<'same_person' | 'first_degree_relative' | ''>('');
-  const [overrideEnabled, setOverrideEnabled] = useState(false);
-  const [overridePatientPct, setOverridePatientPct] = useState('');
-  const [overrideReason, setOverrideReason] = useState('');
-
-  const activeBanks = useMemo(() => getActiveOrgBanks(state.banks, orgId), [state.banks, orgId]);
-
-  const products = state.products.filter((p) => p.orgId === orgId);
-  const customers = state.customers.filter((c) => c.orgId === orgId);
-  const activeInstitutions = useMemo(
-    () => (state.medicalInstitutions ?? []).filter((i) => i.orgId === orgId && i.status === 'active'),
-    [state.medicalInstitutions, orgId],
-  );
-  const contractRules = useMemo(
-    () => (state.medicalContractRules ?? []).filter((r) => r.orgId === orgId),
-    [state.medicalContractRules, orgId],
-  );
-  const selectedInst = activeInstitutions.find((i) => i.id === selectedInstId) ?? activeInstitutions[0] ?? null;
-
-  const todayIso = localTodayIso();
-
-  const getAvailable = (productId: string) =>
-    state.batches
-      .filter(
-        (b) =>
-          b.orgId === orgId &&
-          b.branchId === branchId &&
-          b.productId === productId &&
-          b.qty > 0 &&
-          b.expiryDate >= todayIso
-      )
-      .reduce((s, b) => s + b.qty, 0);
-
-  const getExpiredQty = (productId: string) =>
-    state.batches
-      .filter(
-        (b) =>
-          b.orgId === orgId &&
-          b.branchId === branchId &&
-          b.productId === productId &&
-          b.qty > 0 &&
-          b.expiryDate < todayIso
-      )
-      .reduce((s, b) => s + b.qty, 0);
-
-  const filteredProducts = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return products;
-    return products.filter(
-      (p) =>
-        p.tradeNameAr.toLowerCase().includes(q) ||
-        p.tradeNameEn.toLowerCase().includes(q) ||
-        p.barcode.includes(q) ||
-        (p.altBarcodes ?? []).some((b) => b.toLowerCase().includes(q)) ||
-        (p.internalCode ?? '').toLowerCase().includes(q) ||
-        p.genericName.toLowerCase().includes(q)
-    );
-  }, [products, query]);
-
-  const addToCart = (productId: string) => {
-    setError(null);
-    const sellable = getAvailable(productId);
-    const currentInCart = cart.find((i) => i.productId === productId)?.qty ?? 0;
-    if (currentInCart + 1 > sellable) {
-      const prod = products.find((p) => p.id === productId);
-      const expQty = getExpiredQty(productId);
-      setError(
-        expQty > 0 && sellable === 0
-          ? isAr
-            ? `تعذّر إضافة ${prod?.tradeNameAr ?? ''}: المتوفر فقط منتهي الصلاحية (${expQty}) وتم حظره للسلامة.`
-            : `Cannot add ${prod?.tradeNameEn ?? ''}: only expired stock (${expQty}) exists.`
-          : isAr
-            ? `الكمية المطلوبة غير متوفرة لـ ${prod?.tradeNameAr ?? ''}. المتاح بالمخزون: ${sellable}`
-            : `Insufficient stock for ${prod?.tradeNameEn ?? ''}. Available: ${sellable}`
-      );
-      return false;
-    }
-    setCart((prev) => {
-      const existing = prev.find((i) => i.productId === productId);
-      if (existing) {
-        return prev.map((i) => (i.productId === productId ? { ...i, qty: i.qty + 1 } : i));
-      }
-      return [...prev, { productId, qty: 1 }];
-    });
-    return true;
-  };
-
-  const activeOrg = useMemo(
-    () => state.organizations.find((o) => o.id === orgId),
-    [state.organizations, orgId],
-  );
-
-  const runReceiptPrint = useCallback(
-    async (
-      invoice: SaleInvoice,
-      options: { isReprint: boolean; currentState: ErpState; paidOverride?: number },
-    ) => {
-      setIsPrinting(true);
-      try {
-        const latestHw = loadHardwareSettings();
-        setHardwareSettings(latestHw);
-        const receiptData = buildReceiptPrintData({
-          invoice,
-          org: activeOrg,
-          branding: branding ?? DEFAULT_BRANDING,
-          printerConfig: latestHw.printer,
-          language,
-          banks: options.currentState.banks,
-          isReprint: options.isReprint,
-          amountPaidMinorOverride: options.paidOverride,
-        });
-        const res = await dispatchThermalReceiptPrint(receiptData, latestHw.printer);
-        setPrintStatus({
-          ok: res.ok,
-          text: isAr ? res.messageAr : res.messageEn,
-        });
-        if (options.isReprint) {
-          const audited = await recordReceiptReprintAudit(options.currentState, {
-            orgId,
-            branchId,
-            actor,
-            invoiceId: invoice.id,
-            receiptNo: invoice.receiptNo,
-            printerName: latestHw.printer.printerName,
-            transport: res.mode,
-          });
-          onUpdateState(audited);
-        }
-      } finally {
-        setIsPrinting(false);
-      }
-    },
-    [activeOrg, branding, language, isAr, orgId, branchId, actor, onUpdateState],
-  );
-
-  const processScannedBarcode = useCallback(
-    (rawBarcode: string) => {
-      const result = lookupProductByBarcode(products, rawBarcode);
-      const nowIso = new Date().toISOString();
-      const updatedHw = saveHardwareSettings({
-        ...loadHardwareSettings(),
-        scanner: {
-          ...loadHardwareSettings().scanner,
-          lastScannedBarcode: rawBarcode.trim(),
-          lastScannedAt: nowIso,
-        },
-      });
-      setHardwareSettings(updatedHw);
-
-      if (result.status === 'invalid') {
-        playScannerBeep('error', updatedHw.scanner.soundEnabled);
-        setError(isAr ? 'بيانات الباركود غير صالحة.' : 'Invalid barcode input.');
-        setLastScanBadge({ barcode: rawBarcode, status: 'err', label: isAr ? 'غير صالح' : 'Invalid' });
-        return;
-      }
-
-      if (result.status === 'not_found') {
-        playScannerBeep('error', updatedHw.scanner.soundEnabled);
-        setUnknownBarcode(result.barcode);
-        setLinkTargetProductId(products[0]?.id ?? '');
-        setError(isAr ? `المنتج غير مسجل (${result.barcode})` : `Product not registered (${result.barcode})`);
-        setLastScanBadge({ barcode: result.barcode, status: 'err', label: isAr ? 'المنتج غير مسجل' : 'Not registered' });
-        return;
-      }
-
-      const matchedProduct = result.product!;
-      setUnknownBarcode(null);
-      if (result.status === 'duplicate') {
-        setError(
-          isAr
-            ? `تنبيه: يوجد أكثر من صنف يشترك في الباركود (${result.barcode}). تم اختيار: ${matchedProduct.tradeNameAr}.`
-            : `Warning: Multiple products share barcode (${result.barcode}). Selected: ${matchedProduct.tradeNameEn}.`,
-        );
-      } else {
-        setError(null);
-      }
-
-      const sellable = getAvailable(matchedProduct.id);
-      const currentQty = cart.find((i) => i.productId === matchedProduct.id)?.qty ?? 0;
-      if (sellable <= 0 || currentQty + 1 > sellable) {
-        const expQty = getExpiredQty(matchedProduct.id);
-        playScannerBeep('error', updatedHw.scanner.soundEnabled);
-        setError(
-          expQty > 0 && sellable === 0
-            ? isAr
-              ? `تعذّر إضافة ${matchedProduct.tradeNameAr}: المتوفر فقط منتهي الصلاحية (${expQty}) وتم حظره للسلامة.`
-              : `Cannot add ${matchedProduct.tradeNameEn}: only expired stock (${expQty}) exists.`
-            : isAr
-              ? `المخزون غير كافٍ للصنف ${matchedProduct.tradeNameAr} (المتاح: ${sellable}).`
-              : `Insufficient stock for ${matchedProduct.tradeNameEn} (available: ${sellable}).`,
-        );
-        setLastScanBadge({
-          barcode: result.barcode,
-          status: 'err',
-          label: isAr ? 'مخزون غير كافٍ' : 'Out of stock',
-        });
-        return;
-      }
-
-      setCart((prev) => {
-        const existing = prev.find((i) => i.productId === matchedProduct.id);
-        if (existing) {
-          return prev.map((i) => (i.productId === matchedProduct.id ? { ...i, qty: i.qty + 1 } : i));
-        }
-        return [...prev, { productId: matchedProduct.id, qty: 1 }];
-      });
-      playScannerBeep('ok', updatedHw.scanner.soundEnabled);
-      setLastScanBadge({
-        barcode: result.barcode,
-        status: 'ok',
-        label: isAr ? matchedProduct.tradeNameAr : matchedProduct.tradeNameEn,
-      });
-    },
-    [products, cart, isAr, getAvailable, getExpiredQty],
-  );
-
-  const updateQty = (productId: string, delta: number) => {
-    setCart((prev) =>
-      prev
-        .map((i) => (i.productId === productId ? { ...i, qty: i.qty + delta } : i))
-        .filter((i) => i.qty > 0)
-    );
-  };
-
-  const cartTotalMinor = cart.reduce((sum, item) => {
-    const p = products.find((x) => x.id === item.productId);
-    return sum + (p ? p.salePriceMinor * item.qty : 0);
-  }, 0);
-
-  const requestedDiscountMinor = discountInput.trim() === '' ? 0 : (parseDecimalToMinor(discountInput) ?? 0);
-  const effectiveBeneficiaryType: BeneficiaryType =
-    selectedInst?.requiresRelationship
-      ? (relationship === 'first_degree_relative' ? 'relative_first_degree' : 'employee')
-      : beneficiaryType;
-
-  const applicableRule = useMemo(() => {
-    if (invoiceType !== 'medical_contract' || !selectedInst) return null;
-    return resolveApplicableRule(contractRules, selectedInst.id, todayIso, effectiveBeneficiaryType);
-  }, [invoiceType, selectedInst, contractRules, todayIso, effectiveBeneficiaryType]);
-
-  const contractPreview = useMemo(() => {
-    if (invoiceType !== 'medical_contract' || !selectedInst || cartTotalMinor <= 0) return null;
-    const overrideBps =
-      overrideEnabled && canOverrideContract && overridePatientPct.trim() !== ''
-        ? parsePercentToBps(overridePatientPct) ?? undefined
-        : undefined;
-    const lineCats = cart.map((item) => {
-      const p = products.find((x) => x.id === item.productId);
-      return { category: p?.category, lineTotalMinor: (p?.salePriceMinor ?? 0) * item.qty };
-    });
-    return calculateContractInvoice({
-      institution: selectedInst,
-      rule: applicableRule,
-      invoiceDate: todayIso,
-      subtotalMinor: cartTotalMinor,
-      requestedDiscountMinor,
-      beneficiaryType: effectiveBeneficiaryType,
-      items: lineCats,
-      overridePatientRateBps: overrideBps,
-      overrideReason: overrideEnabled ? overrideReason : undefined,
-      canOverride: canOverrideContract,
-    });
-  }, [
-    invoiceType,
-    selectedInst,
-    cartTotalMinor,
-    cart,
-    products,
-    applicableRule,
-    todayIso,
-    requestedDiscountMinor,
-    effectiveBeneficiaryType,
-    overrideEnabled,
-    canOverrideContract,
-    overridePatientPct,
-    overrideReason,
-  ]);
-
-  const patientDueMinor =
-    invoiceType === 'medical_contract' && contractPreview?.ok
-      ? contractPreview.breakdown.patientContributionMinor
-      : Math.max(0, cartTotalMinor - requestedDiscountMinor);
-
-  const handleCheckout = async () => {
-    setError(null);
-    let splitsPayload: PaymentSplitInput[] | undefined;
-    if (mixedMode && patientDueMinor > 0) {
-      if (splitRows.length === 0) {
-        setError(isAr ? 'أضف دفعة واحدة على الأقل.' : 'Add at least one payment row.');
-        return;
-      }
-      splitsPayload = [];
-      for (const r of splitRows) {
-        const amtMinor = parseDecimalToMinor(r.amount) ?? 0;
-        if (amtMinor <= 0) {
-          setError(isAr ? 'كل دفعة يجب أن تكون بمبلغ أكبر من صفر.' : 'Each payment split must be greater than zero.');
-          return;
-        }
-        if (r.method === 'credit' && !customerId) {
-          setError(isAr ? 'يرجى اختيار عميل للبيع الآجل.' : 'Select a customer for credit payments.');
-          return;
-        }
-        if (r.method === 'bank' && !r.bankId) {
-          setError(
-            activeBanks.length === 0
-              ? (isAr ? 'لا توجد بنوك نشطة مسجلة. يرجى إضافة بنك من إدارة الحسابات البنكية أولاً.' : 'No active banks found. Add a bank account in Bank Accounts first.')
-              : (isAr ? 'يرجى اختيار البنك لإتمام الدفع عبر "بنكي".' : 'Select a bank for each Bank payment row.'),
-          );
-          return;
-        }
-        splitsPayload.push({
-          paymentMethod: r.method,
-          bankId: r.method === 'bank' ? r.bankId : null,
-          amountMinor: amtMinor,
-          referenceNo: r.ref.trim() || null,
-        });
-      }
-      const sumSplit = splitsPayload.reduce((s, p) => s + p.amountMinor, 0);
-      if (sumSplit !== patientDueMinor) {
-        setError(
-          isAr
-            ? `مجموع الدفعات (${(sumSplit / 100).toFixed(2)}) لا يطابق المبلغ المستحق (${(patientDueMinor / 100).toFixed(2)}).`
-            : `Split total (${(sumSplit / 100).toFixed(2)}) must equal amount due (${(patientDueMinor / 100).toFixed(2)}).`,
-        );
-        return;
-      }
-    } else {
-      if (paymentMethod === 'credit' && !customerId) {
-        setError(isAr ? 'يرجى اختيار عميل للبيع الآجل.' : 'Select a customer for credit sales.');
-        return;
-      }
-      if (paymentMethod === 'bank' && patientDueMinor > 0 && !selectedBankId) {
-        setError(
-          activeBanks.length === 0
-            ? (isAr ? 'لا توجد بنوك نشطة مسجلة. يرجى إضافة بنك من إدارة الحسابات البنكية أولاً.' : 'No active banks found. Add a bank account in Bank Accounts first.')
-            : (isAr ? 'يرجى اختيار البنك لإتمام الدفع عبر "بنكي".' : 'Please select a bank account.'),
-        );
-        return;
-      }
-    }
-
-    const overrideBps =
-      overrideEnabled && canOverrideContract && overridePatientPct.trim() !== ''
-        ? parsePercentToBps(overridePatientPct) ?? undefined
-        : undefined;
-    const res = await postSaleTransaction(state, {
-      orgId,
-      branchId,
-      actor,
-      customerId: customerId || null,
-      paymentMethod,
-      bankId: !mixedMode && paymentMethod === 'bank' ? selectedBankId : null,
-      bankReferenceNo: !mixedMode && paymentMethod === 'bank' ? bankReferenceNo : null,
-      payments: splitsPayload,
-      items: cart,
-      invoiceType,
-      requestedDiscountMinor,
-      contract:
-        invoiceType === 'medical_contract' && selectedInst
-          ? {
-              institutionId: selectedInst.id,
-              beneficiaryCode,
-              beneficiaryName,
-              beneficiaryType: effectiveBeneficiaryType,
-              relationship: selectedInst.requiresRelationship ? (relationship || null) : null,
-              overridePatientRateBps: overrideBps,
-              overrideReason: overrideEnabled ? overrideReason : undefined,
-              canOverride: canOverrideContract,
-              canInvoiceContract,
-            }
-          : undefined,
-    });
-    if (!res.ok) {
-      setError(res.error);
-      return;
-    }
-    const paidOverride =
-      !mixedMode && paymentMethod === 'cash' && tenderedCash.trim() !== ''
-        ? Math.max(0, Math.round((Number(tenderedCash) || 0) * 100))
-        : undefined;
-    onUpdateState(res.state);
-    setCart([]);
-    setTenderedCash('');
-    setBankReferenceNo('');
-    setMixedMode(false);
-    setSplitRows([]);
-    setDiscountInput('');
-    setUnknownBarcode(null);
-    if (invoiceType === 'medical_contract') {
-      setBeneficiaryCode('');
-      setBeneficiaryName('');
-      setRelationship('');
-      setOverrideEnabled(false);
-      setOverridePatientPct('');
-      setOverrideReason('');
-    }
-    setLastReceiptIsReprint(false);
-    setLastReceiptPrintedOnce(false);
-    setLastReceiptPaidOverride(paidOverride);
-    setPrintStatus(null);
-    setLastReceipt(res.invoice);
-
-    // Auto-print only after the sale has been committed & saved.
-    // Printing failure never reverses or duplicates the sale.
-    const latestHw = loadHardwareSettings();
-    if (latestHw.printer.autoPrint) {
-      setLastReceiptPrintedOnce(true);
-      void runReceiptPrint(res.invoice, {
-        isReprint: false,
-        currentState: res.state,
-        paidOverride,
-      });
-    }
-  };
-
-  const hasRxInCart = cart.some((i) => products.find((p) => p.id === i.productId)?.requiresRx);
-
-  // Global USB HID Keyboard Wedge scanner listener (respects active typing fields & dialogs)
-  const processScanRef = useRef(processScannedBarcode);
-  processScanRef.current = processScannedBarcode;
-  const hwRef = useRef(hardwareSettings);
-  hwRef.current = hardwareSettings;
-
-  useEffect(() => {
-    if (!scannerEnabled || lastReceipt !== null) {
-      scannerDetectorRef.current.reset();
-      return;
-    }
-
-    const onScannerKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (document.querySelector('[role="dialog"]')) return;
-      const target = e.target as HTMLElement | null;
-      const isEditable =
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-      const isPosSearchBox = isEditable && target === searchInputRef.current;
-
-      // Never intercept Enter/manual typing inside non-search form fields unless it matches a rapid burst
-      const outcome = scannerDetectorRef.current.feedKey(
-        e.key,
-        performance.now(),
-        hwRef.current.scanner,
-      );
-      if (outcome.kind === 'scan') {
-        if (!isEditable || isPosSearchBox) {
-          e.preventDefault();
-          if (isPosSearchBox) setQuery('');
-          processScanRef.current(outcome.barcode);
-        }
-      }
-    };
-
-    window.addEventListener('keydown', onScannerKey);
-    return () => window.removeEventListener('keydown', onScannerKey);
-  }, [scannerEnabled, lastReceipt]);
-
-  useEffect(() => {
-    const onPosKey = (e: KeyboardEvent) => {
-      if (e.key !== 'F9' || cart.length === 0 || lastReceipt !== null) return;
-      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-      if (document.querySelector('[role="dialog"]')) return;
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
-      e.preventDefault();
-      void handleCheckout();
-    };
-    window.addEventListener('keydown', onPosKey);
-    return () => window.removeEventListener('keydown', onPosKey);
-  });
-
-  const handleBarcodeEnter = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter') return;
-    const q = query.trim();
-    if (!q) return;
-    e.preventDefault();
-    const lookup = lookupProductByBarcode(products, q);
-    if (lookup.status === 'found' || lookup.status === 'duplicate') {
-      processScannedBarcode(q);
-      setQuery('');
-      return;
-    }
-    if (filteredProducts.length === 1) {
-      if (addToCart(filteredProducts[0].id)) {
-        setQuery('');
-      }
-      return;
-    }
-    if (/^[A-Za-z0-9\-_]{4,}$/.test(q)) {
-      processScannedBarcode(q);
-    }
-  };
-
-  return (
-    <div className="space-y-5">
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Product Catalog / Barcode Picker */}
-        <section className="lg:col-span-7 space-y-3">
-          {/* USB HID Barcode Scanner Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] px-3 py-2 text-xs">
-            <button
-              type="button"
-              onClick={() => {
-                setScannerEnabled((prev) => !prev);
-                scannerDetectorRef.current.reset();
-              }}
-              className={`h-8 px-3 rounded-md font-semibold flex items-center gap-1.5 cursor-pointer border transition-colors ${
-                scannerEnabled
-                  ? 'bg-[#16A34A] text-white border-[#16A34A]'
-                  : 'bg-[var(--surface)] text-[var(--text-primary)] border-[var(--border-hairline)]'
-              }`}
-            >
-              <Barcode className="w-3.5 h-3.5" />
-              <span>{isAr ? 'تفعيل قارئ الباركود' : 'Enable Barcode Scanner'}</span>
-            </button>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {scannerEnabled && (
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#16A34A] dark:text-[#4ADE80]">
-                  <span className="w-2 h-2 rounded-full bg-[#16A34A] animate-pulse" />
-                  {isAr ? 'جاهز لمسح USB HID' : 'USB HID Ready'}
-                </span>
-              )}
-              {lastScanBadge && (
-                <span
-                  className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
-                    lastScanBadge.status === 'ok'
-                      ? 'border-[#16A34A]/35 bg-[#16A34A]/10 text-[#15803D] dark:text-[#4ADE80]'
-                      : 'border-[#DC2626]/35 bg-[#DC2626]/10 text-[#B91C1C] dark:text-[#F87171]'
-                  }`}
-                  dir="ltr"
-                >
-                  {lastScanBadge.barcode} · {lastScanBadge.label}
-                </span>
-              )}
-            </div>
-          </div>
-
-          {/* Unknown Barcode Action Card */}
-          {unknownBarcode && (
-            <div className="rounded-lg border border-[#DC2626]/40 bg-[#DC2626]/5 p-3 space-y-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="font-bold text-[#DC2626] flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <span>{isAr ? 'المنتج غير مسجل' : 'Product Not Registered'}</span>
-                  <span className="font-mono text-[var(--text-primary)]" dir="ltr">({unknownBarcode})</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setUnknownBarcode(null)}
-                  className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  {isAr ? 'إغلاق' : 'Dismiss'}
-                </button>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuery(unknownBarcode);
-                    searchInputRef.current?.focus();
-                  }}
-                  className="h-8 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium cursor-pointer"
-                >
-                  {isAr ? 'بحث يدوي' : 'Search Manually'}
-                </button>
-                <div className="flex items-center gap-1.5">
-                  <select
-                    value={linkTargetProductId}
-                    onChange={(e) => setLinkTargetProductId(e.target.value)}
-                    className="h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] max-w-[190px]"
-                  >
-                    {products.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {isAr ? p.tradeNameAr : p.tradeNameEn}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      if (!linkTargetProductId) return;
-                      const res = await registerAltBarcodeForProduct(state, {
-                        orgId,
-                        branchId,
-                        actor,
-                        productId: linkTargetProductId,
-                        barcode: unknownBarcode,
-                      });
-                      if (!res.ok) {
-                        setError(res.error);
-                        return;
-                      }
-                      onUpdateState(res.state);
-                      setError(null);
-                      setUnknownBarcode(null);
-                      setLastScanBadge({
-                        barcode: unknownBarcode,
-                        status: 'ok',
-                        label: isAr ? `تم الربط: ${res.product.tradeNameAr}` : `Linked: ${res.product.tradeNameEn}`,
-                      });
-                    }}
-                    className="h-8 px-3 rounded bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer"
-                  >
-                    {isAr ? 'تسجيل الباركود لصنف موجود' : 'Link to Existing'}
-                  </button>
-                </div>
-                {canAddProducts && onNavigate && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate('products')}
-                    className="h-8 px-3 rounded border border-[var(--accent)] text-[var(--accent)] font-semibold cursor-pointer"
-                  >
-                    {isAr ? 'فتح تسجيل صنف جديد' : 'Open Product Registration'}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
-          <div className="relative">
-            <Search className="w-4 h-4 text-[var(--text-muted)] absolute top-1/2 -translate-y-1/2 start-3 pointer-events-none" />
-            <input
-              ref={searchInputRef}
-              type="search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={handleBarcodeEnter}
-              placeholder={
-                isAr
-                  ? 'امسح الباركود + Enter للإضافة السريعة، أو ابحث بالاسم...'
-                  : 'Scan barcode + Enter to quick-add, or search medicine...'
-              }
-              className="w-full h-10 ps-9 pe-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface)] text-sm text-[var(--text-primary)]"
-            />
-          </div>
-
-          <div className="surface-panel rounded-lg divide-y divide-[var(--border-hairline)] overflow-hidden">
-            {filteredProducts.map((p) => {
-              const avail = getAvailable(p.id);
-              const expQty = getExpiredQty(p.id);
-              return (
-                <div
-                  key={p.id}
-                  className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-[var(--surface-subtle)]"
-                >
-                  <div className="min-w-0">
-                    <div className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                      {isAr ? p.tradeNameAr : p.tradeNameEn}
-                    </div>
-                    <div className="text-xs text-[var(--text-muted)] font-mono flex flex-wrap items-center gap-1.5" dir="ltr">
-                      <span>
-                        {p.barcode} · {p.unit} · Stock: {avail}
-                        {p.requiresRx ? ' · Rx' : ''}
-                      </span>
-                      {expQty > 0 && (
-                        <span className="text-[11px] font-semibold text-[#DC2626]">
-                          · {isAr ? `منتهي محظور: ${expQty}` : `Expired blocked: ${expQty}`}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span className="text-sm font-mono tabular-nums font-semibold text-[var(--text-primary)]" dir="ltr">
-                      {formatMoneyMinor(p.salePriceMinor)}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={avail === 0}
-                      onClick={() => addToCart(p.id)}
-                      className="h-8 px-3 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white dark:text-[#0B1117] text-xs font-semibold cursor-pointer"
-                    >
-                      {isAr ? 'إضافة' : 'Add'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Cart & Checkout */}
-        <section className="lg:col-span-5 surface-panel rounded-lg p-5 space-y-4">
-          <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-3">
-            <h2 className="text-base font-semibold">{isAr ? 'سلة الصرف (FEFO تلقائي)' : 'Checkout Cart (Auto FEFO)'}</h2>
-            <span className="text-xs font-mono tabular-nums text-[var(--text-muted)]">
-              {cart.length} {isAr ? 'أصناف' : 'items'}
-            </span>
-          </div>
-
-          {cart.length === 0 ? (
-            <div className="py-8 text-center text-sm text-[var(--text-muted)]">
-              {isAr ? 'السلة فارغة. اختر دواءً أو امسح باركود للبدء.' : 'Cart is empty. Select a medicine or scan a barcode.'}
-            </div>
-          ) : (
-            <div className="divide-y divide-[var(--border-hairline)]">
-              {cart.map((item) => {
-                const p = products.find((x) => x.id === item.productId);
-                if (!p) return null;
-                return (
-                  <div key={item.productId} className="py-2.5 flex items-center justify-between gap-2 text-sm">
-                    <div className="min-w-0">
-                      <div className="font-medium truncate">{isAr ? p.tradeNameAr : p.tradeNameEn}</div>
-                      <div className="text-xs font-mono tabular-nums text-[var(--text-muted)]" dir="ltr">
-                        {formatMoneyMinor(p.salePriceMinor * item.qty)}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => updateQty(item.productId, -1)}
-                        className="h-7 w-7 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"
-                      >
-                        <Minus className="w-3 h-3" />
-                      </button>
-                      <span className="w-6 text-center font-mono tabular-nums text-xs">{item.qty}</span>
-                      <button
-                        type="button"
-                        onClick={() => updateQty(item.productId, 1)}
-                        className="h-7 w-7 rounded border border-[var(--border-hairline)] flex items-center justify-center cursor-pointer"
-                      >
-                        <Plus className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setCart((prev) => prev.filter((i) => i.productId !== item.productId))}
-                        className="h-7 w-7 rounded text-[var(--text-muted)] hover:text-[#DC2626] flex items-center justify-center cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          <div className="space-y-3 pt-3 border-t border-[var(--border-hairline)]">
-            {/* Invoice Type Toggle */}
-            <div className="grid grid-cols-2 gap-1 p-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  setInvoiceType('cash');
-                  setError(null);
-                }}
-                className={`h-8 rounded font-semibold cursor-pointer ${
-                  invoiceType === 'cash'
-                    ? 'bg-[var(--surface)] text-[var(--accent)]'
-                    : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                {isAr ? 'فاتورة نقدية' : 'Cash Invoice'}
-              </button>
-              <button
-                type="button"
-                disabled={!canInvoiceContract || activeInstitutions.length === 0}
-                onClick={() => {
-                  setInvoiceType('medical_contract');
-                  if (!selectedInstId && activeInstitutions[0]) setSelectedInstId(activeInstitutions[0].id);
-                  setError(null);
-                }}
-                className={`h-8 rounded font-semibold cursor-pointer disabled:opacity-40 ${
-                  invoiceType === 'medical_contract'
-                    ? 'bg-[var(--surface)] text-[var(--accent)]'
-                    : 'text-[var(--text-secondary)]'
-                }`}
-              >
-                {isAr ? 'فاتورة تعاقد طبي' : 'Medical Contract'}
-              </button>
-            </div>
-
-            {/* Dynamic Medical Contract Fields */}
-            {invoiceType === 'medical_contract' && selectedInst && (
-              <div className="rounded-md border border-[var(--accent)]/35 bg-[var(--accent-soft)]/40 p-3 space-y-2.5 text-xs">
-                <label className="block space-y-1">
-                  <span className="font-semibold text-[var(--text-primary)]">{isAr ? 'المؤسسة المتعاقدة' : 'Contracted Institution'}</span>
-                  <select
-                    value={selectedInst.id}
-                    onChange={(e) => {
-                      setSelectedInstId(e.target.value);
-                      setRelationship('');
-                      setError(null);
-                    }}
-                    className="w-full h-9 px-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface)]"
-                  >
-                    {activeInstitutions.map((inst) => (
-                      <option key={inst.id} value={inst.id}>
-                        {isAr ? inst.nameAr : inst.nameEn}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <label className="space-y-1">
-                    <span className="text-[var(--text-secondary)]">
-                      {isAr ? 'رقم / رمز المستفيد' : 'Beneficiary Code'}{selectedInst.requiresBeneficiaryCode ? ' *' : ''}
-                    </span>
-                    <input
-                      value={beneficiaryCode}
-                      onChange={(e) => setBeneficiaryCode(e.target.value)}
-                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
-                      dir="ltr"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-[var(--text-secondary)]">
-                      {isAr ? 'اسم المستفيد' : 'Beneficiary Name'}{selectedInst.requiresBeneficiaryName ? ' *' : ''}
-                    </span>
-                    <input
-                      value={beneficiaryName}
-                      onChange={(e) => setBeneficiaryName(e.target.value)}
-                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
-                    />
-                  </label>
-                </div>
-
-                {/* Relationship field appears ONLY when configured by the selected institution (e.g., Sudanese Customs Forces) */}
-                {selectedInst.requiresRelationship && (
-                  <label className="block space-y-1">
-                    <span className="font-semibold text-[var(--text-primary)]">{isAr ? 'صلة القرابة *' : 'Relationship *'}</span>
-                    <select
-                      value={relationship}
-                      onChange={(e) => setRelationship(e.target.value as 'same_person' | 'first_degree_relative' | '')}
-                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
-                    >
-                      <option value="">{isAr ? 'اختر صلة القرابة...' : 'Select relationship...'}</option>
-                      <option value="same_person">{isAr ? 'نفس الشخص (الموظف)' : 'Same Person (Employee)'}</option>
-                      <option value="first_degree_relative">{isAr ? 'قريب درجة أولى' : 'First-Degree Relative'}</option>
-                    </select>
-                  </label>
-                )}
-
-                {!selectedInst.requiresRelationship && selectedInst.requiresBeneficiaryType && (
-                  <label className="block space-y-1">
-                    <span className="text-[var(--text-secondary)]">{isAr ? 'نوع المستفيد *' : 'Beneficiary Type *'}</span>
-                    <select
-                      value={beneficiaryType}
-                      onChange={(e) => setBeneficiaryType(e.target.value as BeneficiaryType)}
-                      className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
-                    >
-                      <option value="employee">{isAr ? 'موظف' : 'Employee'}</option>
-                      <option value="relative_first_degree">{isAr ? 'قريب درجة أولى' : 'First-Degree Relative'}</option>
-                    </select>
-                  </label>
-                )}
-
-                {applicableRule && (
-                  <div className="text-[11px] font-mono text-[var(--text-secondary)] flex flex-wrap justify-between gap-1 pt-1 border-t border-[var(--border-hairline)]" dir="ltr">
-                    <span>Rule v{applicableRule.version}: Pt {formatBpsPercent(applicableRule.patientRateBps)} / Inst {formatBpsPercent(applicableRule.institutionRateBps)}</span>
-                    <span>Cap: {applicableRule.coverageLimitMinor === null ? 'Unlimited' : formatMoneyMinor(applicableRule.coverageLimitMinor)}</span>
-                  </div>
-                )}
-
-                {canOverrideContract && (
-                  <div className="pt-1 border-t border-[var(--border-hairline)] space-y-1.5">
-                    <label className="flex items-center gap-2 cursor-pointer text-[11px] font-semibold text-[#D97706]">
-                      <input type="checkbox" checked={overrideEnabled} onChange={(e) => setOverrideEnabled(e.target.checked)} />
-                      <span>{isAr ? 'تجاوز يدوي لنسبة التحمل (صلاحية خاصة)' : 'Authorized Percentage Override'}</span>
-                    </label>
-                    {overrideEnabled && (
-                      <div className="grid grid-cols-3 gap-2">
-                        <input
-                          type="number"
-                          min="0"
-                          max="100"
-                          step="0.01"
-                          value={overridePatientPct}
-                          onChange={(e) => setOverridePatientPct(e.target.value)}
-                          placeholder={isAr ? 'المريض %' : 'Pt %'}
-                          className="h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
-                          dir="ltr"
-                        />
-                        <input
-                          value={overrideReason}
-                          onChange={(e) => setOverrideReason(e.target.value)}
-                          placeholder={isAr ? 'سبب التجاوز (إلزامي)' : 'Override reason'}
-                          className="col-span-2 h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
-                        />
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <select
-              value={customerId}
-              onChange={(e) => setCustomerId(e.target.value)}
-              className="w-full h-9 px-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs"
-            >
-              <option value="">{isAr ? 'عميل نقدي عابر' : 'Walk-in Cash Customer'}</option>
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.fullName}
-                </option>
-              ))}
-            </select>
-
-            <div className="space-y-2">
-              <div className="grid grid-cols-4 gap-1 p-1 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] text-xs">
-                {(['cash', 'bank', 'credit'] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => {
-                      setMixedMode(false);
-                      setPaymentMethod(m);
-                      if (m !== 'bank') {
-                        setSelectedBankId('');
-                        setBankReferenceNo('');
-                      }
-                    }}
-                    className={`h-8 rounded font-medium cursor-pointer ${
-                      !mixedMode && paymentMethod === m ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'
-                    }`}
-                  >
-                    {getPaymentMethodLabel(m, language)}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (!mixedMode && splitRows.length === 0) {
-                      const defaultHalf = Math.floor(patientDueMinor / 2);
-                      const rest = patientDueMinor - defaultHalf;
-                      setSplitRows([
-                        { id: `sp-1`, method: 'cash', bankId: '', amount: defaultHalf > 0 ? (defaultHalf / 100).toFixed(2) : '', ref: '' },
-                        { id: `sp-2`, method: 'bank', bankId: activeBanks[0]?.id ?? '', amount: rest > 0 ? (rest / 100).toFixed(2) : '', ref: '' },
-                      ]);
-                    }
-                    setMixedMode(true);
-                  }}
-                  className={`h-8 rounded font-medium cursor-pointer ${
-                    mixedMode ? 'bg-[var(--surface)] text-[var(--accent)] font-semibold' : 'text-[var(--text-secondary)]'
-                  }`}
-                >
-                  {getPaymentMethodLabel('mixed', language)}
-                </button>
-              </div>
-
-              {!mixedMode && paymentMethod === 'bank' && (
-                <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 space-y-2 text-xs">
-                  {activeBanks.length === 0 ? (
-                    <div className="text-[11px] font-medium text-[#DC2626]">
-                      {isAr
-                        ? 'لا توجد بنوك نشطة مسجلة. يرجى إضافة بنك من قسم إدارة الحسابات البنكية أولاً.'
-                        : 'No active banks found. Please add an active bank in Bank Accounts settings first.'}
-                    </div>
-                  ) : (
-                    <>
-                      <label className="block space-y-1">
-                        <span className="text-[var(--text-secondary)] font-medium">
-                          {isAr ? 'اختر البنك *' : 'Select Bank *'}
-                        </span>
-                        <select
-                          required
-                          value={selectedBankId}
-                          onChange={(e) => setSelectedBankId(e.target.value)}
-                          className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
-                        >
-                          <option value="">{isAr ? 'اختر البنك' : 'Select Bank'}</option>
-                          {activeBanks.map((b) => (
-                            <option key={b.id} value={b.id}>
-                              {b.bankName} ({b.currency})
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <label className="block space-y-1">
-                        <span className="text-[var(--text-muted)]">
-                          {isAr ? 'رقم المرجع / الإشعار البنكي (اختياري)' : 'Bank Reference No. (optional)'}
-                        </span>
-                        <input
-                          value={bankReferenceNo}
-                          onChange={(e) => setBankReferenceNo(e.target.value)}
-                          placeholder={isAr ? 'مثال: TRX-123456' : 'e.g. TRX-123456'}
-                          className="w-full h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono"
-                          dir="ltr"
-                        />
-                      </label>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {mixedMode && (() => {
-                const splitSumMinor = splitRows.reduce((s, r) => s + (parseDecimalToMinor(r.amount) ?? 0), 0);
-                const diffMinor = patientDueMinor - splitSumMinor;
-                return (
-                  <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 space-y-2 text-xs">
-                    {splitRows.map((row, idx) => (
-                      <div key={row.id} className="space-y-1.5 pb-2 border-b border-[var(--border-hairline)] last:border-b-0 last:pb-0">
-                        <div className="flex items-center gap-1.5">
-                          <select
-                            value={row.method}
-                            onChange={(e) => {
-                              const nextMethod = e.target.value as 'cash' | 'bank' | 'credit';
-                              setSplitRows((prev) =>
-                                prev.map((item) =>
-                                  item.id === row.id
-                                    ? { ...item, method: nextMethod, bankId: nextMethod === 'bank' ? (item.bankId || activeBanks[0]?.id || '') : '' }
-                                    : item,
-                                ),
-                              );
-                            }}
-                            className="h-8 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)]"
-                          >
-                            <option value="cash">{getPaymentMethodLabel('cash', language)}</option>
-                            <option value="bank">{getPaymentMethodLabel('bank', language)}</option>
-                            <option value="credit">{getPaymentMethodLabel('credit', language)}</option>
-                          </select>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0.01"
-                            value={row.amount}
-                            onChange={(e) =>
-                              setSplitRows((prev) =>
-                                prev.map((item) => (item.id === row.id ? { ...item, amount: e.target.value } : item)),
-                              )
-                            }
-                            placeholder={isAr ? 'المبلغ' : 'Amount'}
-                            className="h-8 flex-1 min-w-0 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono text-end"
-                            dir="ltr"
-                          />
-                          {splitRows.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => setSplitRows((prev) => prev.filter((item) => item.id !== row.id))}
-                              className="h-8 px-2 rounded border border-[var(--border-hairline)] text-[#DC2626] hover:bg-[#DC2626]/10 cursor-pointer"
-                              aria-label={isAr ? 'حذف الدفعة' : 'Remove payment'}
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                        {row.method === 'bank' && (
-                          <div className="grid grid-cols-2 gap-1.5">
-                            <select
-                              required
-                              value={row.bankId}
-                              onChange={(e) =>
-                                setSplitRows((prev) =>
-                                  prev.map((item) => (item.id === row.id ? { ...item, bankId: e.target.value } : item)),
-                                )
-                              }
-                              className="h-7 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-[11px]"
-                            >
-                              <option value="">{isAr ? 'اختر البنك' : 'Select Bank'}</option>
-                              {activeBanks.map((b) => (
-                                <option key={b.id} value={b.id}>
-                                  {b.bankName}
-                                </option>
-                              ))}
-                            </select>
-                            <input
-                              value={row.ref}
-                              onChange={(e) =>
-                                setSplitRows((prev) =>
-                                  prev.map((item) => (item.id === row.id ? { ...item, ref: e.target.value } : item)),
-                                )
-                              }
-                              placeholder={isAr ? 'رقم المرجع (اختياري)' : 'Ref (optional)'}
-                              className="h-7 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono text-[11px]"
-                              dir="ltr"
-                            />
-                          </div>
-                        )}
-                        {idx === splitRows.length - 1 && diffMinor > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const nextAmt = (parseDecimalToMinor(row.amount) ?? 0) + diffMinor;
-                              setSplitRows((prev) =>
-                                prev.map((item) => (item.id === row.id ? { ...item, amount: (nextAmt / 100).toFixed(2) } : item)),
-                              );
-                            }}
-                            className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-                          >
-                            {isAr ? `إضافة المتبقي (${formatMoneyMinor(diffMinor)})` : `Fill remaining (${formatMoneyMinor(diffMinor)})`}
-                          </button>
-                        )}
-                      </div>
-                    ))}
-                    <div className="flex items-center justify-between pt-1.5 border-t border-[var(--border-hairline)]">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSplitRows((prev) => [
-                            ...prev,
-                            {
-                              id: `sp-${Date.now()}-${prev.length}`,
-                              method: 'bank',
-                              bankId: activeBanks[0]?.id ?? '',
-                              amount: diffMinor > 0 ? (diffMinor / 100).toFixed(2) : '',
-                              ref: '',
-                            },
-                          ])
-                        }
-                        className="text-[11px] font-semibold text-[var(--accent)] hover:underline flex items-center gap-1 cursor-pointer"
-                      >
-                        <Plus className="w-3 h-3" />
-                        {isAr ? 'إضافة دفعة / بنك آخر' : 'Add payment / bank'}
-                      </button>
-                      <span
-                        className={`font-mono text-[11px] font-semibold ${diffMinor === 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
-                        dir="ltr"
-                      >
-                        {diffMinor === 0
-                          ? (isAr ? 'متطابق ✓' : 'Balanced ✓')
-                          : `${isAr ? 'فرق:' : 'Diff:'} ${formatMoneyMinor(diffMinor)}`}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })()}
-            </div>
-
-            {invoiceType === 'medical_contract' && contractPreview && contractPreview.ok ? (
-              <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3 space-y-1.5 text-xs">
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">{isAr ? 'إجمالي الفاتورة' : 'Invoice Subtotal'}</span>
-                  <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.originalSubtotalMinor)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">{isAr ? 'المبلغ المغطى' : 'Covered Amount'}</span>
-                  <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.coveredAmountMinor)}</span>
-                </div>
-                {contractPreview.breakdown.excessAmountMinor > 0 && (
-                  <div className="flex justify-between text-[#D97706] font-semibold">
-                    <span>{isAr ? 'فائض نقدي فوق السقف (100% مريض)' : 'Excess Cash Above Ceiling'}</span>
-                    <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.excessAmountMinor)}</span>
-                  </div>
-                )}
-                <div className="flex justify-between">
-                  <span className="text-[var(--text-muted)]">
-                    {isAr ? 'حصة المريض التعاقدية' : 'Contractual Patient Share'} ({formatBpsPercent(contractPreview.breakdown.appliedPatientRateBps)})
-                  </span>
-                  <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.contractualPatientMinor)}</span>
-                </div>
-                <div className="flex justify-between pt-1.5 border-t border-[var(--border-hairline)] font-bold text-sm">
-                  <span>{isAr ? 'المطلوب من المريض الآن' : 'Patient Total Due'}</span>
-                  <span className="font-mono text-[var(--text-primary)]" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.patientContributionMinor)}</span>
-                </div>
-                <div className="flex justify-between font-bold text-[var(--accent)]">
-                  <span>{isAr ? 'حصة المؤسسة (مطالبة GL 1120)' : 'Institution Receivable (GL 1120)'}</span>
-                  <span className="font-mono" dir="ltr">{formatMoneyMinor(contractPreview.breakdown.institutionContributionMinor)}</span>
-                </div>
-              </div>
-            ) : (
-              <div className="flex items-baseline justify-between pt-2">
-                <span className="text-sm font-semibold">{isAr ? 'الإجمالي' : 'Total'}</span>
-                <span className="text-xl font-bold font-mono tabular-nums text-[var(--accent)]" dir="ltr">
-                  {formatMoneyMinor(cartTotalMinor)}
-                </span>
-              </div>
-            )}
-
-            {!mixedMode && paymentMethod === 'cash' && patientDueMinor > 0 && (() => {
-              const tenderedMinor = Math.round((Number(tenderedCash) || 0) * 100);
-              const changeMinor = tenderedMinor - patientDueMinor;
-              const quickSteps = [
-                patientDueMinor,
-                Math.ceil(patientDueMinor / 100000) * 100000,
-                Math.ceil(patientDueMinor / 500000) * 500000,
-              ].filter((v, i, arr) => v >= patientDueMinor && arr.indexOf(v) === i);
-              return (
-                <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-2.5 space-y-2 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[var(--text-muted)]">{isAr ? 'المبلغ المستلم (SDG)' : 'Cash Tendered (SDG)'}</span>
-                    <input
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      value={tenderedCash}
-                      onChange={(e) => setTenderedCash(e.target.value)}
-                      placeholder={(patientDueMinor / 100).toFixed(2)}
-                      className="h-7 w-28 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono text-end"
-                      dir="ltr"
-                    />
-                  </div>
-                  <div className="flex flex-wrap gap-1">
-                    {quickSteps.map((qMinor) => (
-                      <button
-                        key={qMinor}
-                        type="button"
-                        onClick={() => setTenderedCash((qMinor / 100).toFixed(2))}
-                        className="h-6 px-2 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono text-[11px] hover:border-[var(--accent)] cursor-pointer"
-                        dir="ltr"
-                      >
-                        {(qMinor / 100).toLocaleString('en-US')}
-                      </button>
-                    ))}
-                  </div>
-                  {tenderedCash !== '' && (
-                    <div className="flex items-center justify-between pt-1 border-t border-[var(--border-hairline)] font-semibold">
-                      <span>{changeMinor >= 0 ? (isAr ? 'الباقي للعميل' : 'Change Due') : (isAr ? 'المبلغ المتبقي' : 'Shortfall')}</span>
-                      <span
-                        className={`font-mono tabular-nums ${changeMinor >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}
-                        dir="ltr"
-                      >
-                        {formatMoneyMinor(Math.abs(changeMinor))}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            {hasRxInCart && (
-              <div className="flex items-center gap-2 text-xs font-medium text-[#D97706] dark:text-[#F59E0B]">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  {isAr
-                    ? 'السلة تحتوي على أصناف تتطلب وصفة طبية (Rx) — تأكد من مطابقة الوصفة قبل الصرف.'
-                    : 'Cart contains prescription-only (Rx) medicine — verify prescription before dispensing.'}
-                </span>
-              </div>
-            )}
-
-            {error && <div className="text-xs font-medium text-[#DC2626] dark:text-[#EF4444]">{error}</div>}
-
-            <button
-              type="button"
-              disabled={cart.length === 0}
-              onClick={handleCheckout}
-              className="w-full h-10 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white dark:text-[#0B1117] text-sm font-semibold cursor-pointer"
-            >
-              {isAr ? 'ترحيل الفاتورة وإصدار الإيصال (F9)' : 'Post Sale & Issue Receipt (F9)'}
-            </button>
-          </div>
-        </section>
-      </div>
-
-      {/* Recent Sales Table */}
-      {state.sales.filter((s) => s.orgId === orgId).length > 0 && (() => {
-        const orgSales = state.sales.filter((s) => s.orgId === orgId);
-        const rq = receiptQuery.trim().toLowerCase();
-        const visibleSales = rq
-          ? orgSales.filter((s) => {
-              const summary = formatInvoicePaymentSummary(s, state.banks, language).toLowerCase();
-              return (
-                s.receiptNo.toLowerCase().includes(rq) ||
-                s.customerName.toLowerCase().includes(rq) ||
-                s.paymentMethod.includes(rq) ||
-                summary.includes(rq)
-              );
-            })
-          : orgSales;
-        return (
-        <section className="surface-panel rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex flex-wrap items-center justify-between gap-2 text-sm font-semibold">
-            <span>{isAr ? `الفواتير الصادرة (${visibleSales.length})` : `Issued Receipts (${visibleSales.length})`}</span>
-            <div className="flex items-center gap-2 text-xs font-normal">
-              <input
-                type="search"
-                value={receiptQuery}
-                onChange={(e) => setReceiptQuery(e.target.value)}
-                placeholder={isAr ? 'بحث برقم الإيصال أو العميل...' : 'Filter receipt or customer...'}
-                className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] w-44"
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  generateCsvDownload(
-                    'sales_receipts.csv',
-                    ['Receipt No', 'Date', 'Customer', 'Payment', 'Total SDG', 'Cashier'],
-                    visibleSales.map((inv) => [inv.receiptNo, inv.createdAt, inv.customerName, formatInvoicePaymentSummary(inv, state.banks, language), (inv.totalMinor / 100).toFixed(2), inv.createdBy])
-                  )
-                }
-                className="h-8 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-medium flex items-center gap-1 cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                CSV
-              </button>
-            </div>
-          </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-[var(--text-muted)]">
-                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'رقم الإيصال' : 'Receipt No'}</th>
-                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'العميل' : 'Customer'}</th>
-                  <th className="py-2.5 px-4 text-start font-medium">{isAr ? 'الدفع' : 'Payment'}</th>
-                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'الإجمالي' : 'Total'}</th>
-                  <th className="py-2.5 px-4 text-end font-medium">{isAr ? 'طباعة' : 'Print'}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[var(--border-hairline)]">
-                {visibleSales
-                  .slice(0, 15)
-                  .map((inv) => (
-                    <tr key={inv.id} className="hover:bg-[var(--surface-subtle)]">
-                      <td className="py-2.5 px-4 font-mono font-semibold" dir="ltr">{inv.receiptNo}</td>
-                      <td className="py-2.5 px-4">{inv.customerName}</td>
-                      <td className="py-2.5 px-4">{formatInvoicePaymentSummary(inv, state.banks, language)}</td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">
-                        {formatMoneyMinor(inv.totalMinor)}
-                      </td>
-                      <td className="py-2.5 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setLastReceiptIsReprint(true);
-                            setLastReceiptPrintedOnce(true);
-                            setLastReceiptPaidOverride(undefined);
-                            setPrintStatus(null);
-                            setLastReceipt(inv);
-                          }}
-                          className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline cursor-pointer"
-                        >
-                          <Printer className="w-3.5 h-3.5" />
-                          {isAr ? 'إعادة طباعة' : 'Reprint'}
-                        </button>
-                        {(state.salesReturns ?? []).some((r) => r.originalInvoiceId === inv.id) ? (
-                          <span className="text-[11px] font-mono text-[#D97706]">
-                            {isAr ? 'مرتجع' : 'returned'}
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={async () => {
-                              const res = await postSalesReturn(state, {
-                                orgId,
-                                branchId,
-                                actor,
-                                invoiceId: inv.id,
-                                reason: isAr ? 'مرتجع عميل' : 'Customer return',
-                              });
-                              if (res.ok) onUpdateState(res.state);
-                              else setError(res.error);
-                            }}
-                            className="text-[#DC2626] hover:underline cursor-pointer"
-                          >
-                            {isAr ? 'إرجاع' : 'Return'}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-        );
-      })()}
-
-      {/* Completed Invoice & Arabic RTL Thermal Receipt Modal */}
-      {lastReceipt && (
-        <div className="fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4" role="dialog" aria-modal="true">
-          <div className="surface-panel rounded-lg max-w-md w-full max-h-[92vh] flex flex-col overflow-hidden">
-            <div className="px-5 py-3 border-b border-[var(--border-hairline)] bg-[var(--surface-subtle)] flex items-center justify-between gap-2">
-              <div className="text-sm font-bold flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-[#16A34A]" />
-                <span>
-                  {lastReceiptIsReprint
-                    ? isAr ? 'إعادة طباعة الفاتورة' : 'Reprint Invoice'
-                    : isAr ? 'تم إتمام البيع بنجاح' : 'Sale Completed'}
-                </span>
-              </div>
-              <span className="font-mono text-xs text-[var(--text-muted)]" dir="ltr">
-                {lastReceipt.receiptNo}
-              </span>
-            </div>
-
-            <div className="flex-1 overflow-y-auto p-4 bg-[var(--canvas)]">
-              <ReceiptPreview
-                data={buildReceiptPrintData({
-                  invoice: lastReceipt,
-                  org: activeOrg,
-                  branding: branding ?? DEFAULT_BRANDING,
-                  printerConfig: hardwareSettings.printer,
-                  language,
-                  banks: state.banks,
-                  isReprint: lastReceiptIsReprint,
-                  amountPaidMinorOverride: lastReceiptPaidOverride,
-                })}
-              />
-            </div>
-
-            <div className="px-5 py-3 border-t border-[var(--border-hairline)] bg-[var(--surface)] space-y-2.5">
-              {printStatus && (
-                <div
-                  className={`rounded border px-3 py-1.5 text-[11px] font-medium ${
-                    printStatus.ok
-                      ? 'border-[#16A34A]/35 bg-[#16A34A]/10 text-[#15803D] dark:text-[#4ADE80]'
-                      : 'border-[#D97706]/35 bg-[#D97706]/10 text-[#92400E] dark:text-[#FBBF24]'
-                  }`}
-                >
-                  {printStatus.text}
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={isPrinting}
-                    onClick={() => {
-                      const treatAsReprint = lastReceiptIsReprint || lastReceiptPrintedOnce;
-                      setLastReceiptPrintedOnce(true);
-                      if (treatAsReprint) setLastReceiptIsReprint(true);
-                      void runReceiptPrint(lastReceipt, {
-                        isReprint: treatAsReprint,
-                        currentState: state,
-                        paidOverride: lastReceiptPaidOverride,
-                      });
-                    }}
-                    className="h-9 px-3 rounded-md bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 text-white dark:text-[#0B1117] text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Printer className="w-3.5 h-3.5" />
-                    {isPrinting
-                      ? isAr ? 'جارٍ الطباعة...' : 'Printing...'
-                      : isAr ? 'طباعة الإيصال' : 'Print Receipt'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => window.print()}
-                    className="h-9 px-2.5 rounded-md border border-[var(--border-hairline)] text-xs font-medium cursor-pointer"
-                    title={isAr ? 'طباعة المتصفح الاحتياطية' : 'Browser print fallback'}
-                  >
-                    {isAr ? 'المتصفح' : 'Browser'}
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLastReceipt(null);
-                      setPrintStatus(null);
-                      setLastReceiptIsReprint(false);
-                    }}
-                    className="h-9 px-3 rounded-md border border-[var(--border-hairline)] text-xs font-medium cursor-pointer"
-                  >
-                    {isAr ? 'إتمام البيع' : 'Complete Sale'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLastReceipt(null);
-                      setPrintStatus(null);
-                      setLastReceiptIsReprint(false);
-                      setCart([]);
-                      setQuery('');
-                      setError(null);
-                      setUnknownBarcode(null);
-                      setTimeout(() => searchInputRef.current?.focus(), 40);
-                    }}
-                    className="h-9 px-3 rounded-md border border-[var(--accent)] text-[var(--accent)] text-xs font-semibold cursor-pointer"
-                  >
-                    {isAr ? 'بيع جديد' : 'New Sale'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
 
 export function ProductsView({ state, language, orgId, branchId, actor, branding, onUpdateState }: SharedErpProps) {
   const isAr = language === 'ar';
@@ -1809,17 +298,38 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [editing, setEditing] = useState<Product | null>(null);
   const [labelProduct, setLabelProduct] = useState<Product | null>(null);
-  const [editDraft, setEditDraft] = useState({ barcode: '', salePrice: '', costPrice: '', reorderLevel: '10', requiresRx: false });
+  const [editDraft, setEditDraft] = useState({
+    tradeNameAr: '',
+    tradeNameEn: '',
+    genericName: '',
+    manufacturer: '',
+    dosageStrength: '',
+    dosageForm: '',
+    packageSize: '',
+    category: '',
+    barcode: '',
+    salePrice: '',
+    costPrice: '',
+    reorderLevel: '10',
+    notes: '',
+    requiresRx: false,
+  });
   const [form, setForm] = useState({
     sku: '',
     tradeNameAr: '',
     tradeNameEn: '',
     genericName: '',
+    manufacturer: '',
+    dosageStrength: '',
+    dosageForm: 'أقراص / Tablets',
+    packageSize: '',
     category: 'Antibiotics',
     unit: 'Box',
     barcode: '',
     salePrice: '',
     costPrice: '',
+    reorderLevel: '10',
+    notes: '',
     requiresRx: false,
   });
 
@@ -1833,21 +343,38 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
 
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.tradeNameAr || !form.barcode || !form.salePrice) return;
+    if (!form.tradeNameAr.trim()) {
+      setFeedback({ ok: false, text: isAr ? 'يرجى إدخال الاسم التجاري للدواء.' : 'Please enter the medicine trade name.' });
+      return;
+    }
+    if (!form.barcode.trim()) {
+      setFeedback({ ok: false, text: isAr ? 'يرجى مسح أو إدخال الباركود.' : 'Please scan or enter the barcode.' });
+      return;
+    }
+    const saleNum = Number(form.salePrice);
+    if (!Number.isFinite(saleNum) || saleNum <= 0) {
+      setFeedback({ ok: false, text: isAr ? 'سعر البيع يجب أن يكون رقماً أكبر من صفر.' : 'Sale price must be greater than zero.' });
+      return;
+    }
     const res = await addProductValidated(state, {
       orgId,
       branchId,
       actor,
       sku: form.sku || `MED-${Date.now().toString().slice(-4)}`,
-      tradeNameAr: form.tradeNameAr,
-      tradeNameEn: form.tradeNameEn || form.tradeNameAr,
-      genericName: form.genericName || '-',
+      tradeNameAr: form.tradeNameAr.trim(),
+      tradeNameEn: form.tradeNameEn.trim() || form.tradeNameAr.trim(),
+      genericName: form.genericName.trim() || '-',
+      manufacturer: form.manufacturer.trim() || undefined,
+      dosageStrength: form.dosageStrength.trim() || undefined,
+      dosageForm: form.dosageForm.trim() || undefined,
+      packageSize: form.packageSize.trim() || undefined,
+      notes: form.notes.trim() || undefined,
       category: form.category,
       unit: form.unit,
-      barcode: form.barcode,
-      salePriceMinor: Math.round(Number(form.salePrice) * 100),
-      costPriceMinor: Math.round(Number(form.costPrice || form.salePrice) * 70),
-      reorderLevel: 10,
+      barcode: form.barcode.trim(),
+      salePriceMinor: Math.round(saleNum * 100),
+      costPriceMinor: Math.round((Number(form.costPrice) > 0 ? Number(form.costPrice) : saleNum * 0.7) * 100),
+      reorderLevel: Math.max(0, Math.round(Number(form.reorderLevel) || 10)),
       requiresRx: form.requiresRx,
     });
     if (!res.ok) {
@@ -1857,16 +384,42 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
     onUpdateState(res.state);
     setShowForm(false);
     setFeedback({ ok: true, text: isAr ? 'تمت إضافة الصنف بنجاح إلى كتالوج المؤسسة.' : 'Medicine added to organization catalog.' });
-    setForm({ sku: '', tradeNameAr: '', tradeNameEn: '', genericName: '', category: 'Antibiotics', unit: 'Box', barcode: '', salePrice: '', costPrice: '', requiresRx: false });
+    setForm({
+      sku: '',
+      tradeNameAr: '',
+      tradeNameEn: '',
+      genericName: '',
+      manufacturer: '',
+      dosageStrength: '',
+      dosageForm: 'أقراص / Tablets',
+      packageSize: '',
+      category: 'Antibiotics',
+      unit: 'Box',
+      barcode: '',
+      salePrice: '',
+      costPrice: '',
+      reorderLevel: '10',
+      notes: '',
+      requiresRx: false,
+    });
   };
 
   const startEdit = (p: Product) => {
     setEditing(p);
     setEditDraft({
+      tradeNameAr: p.tradeNameAr,
+      tradeNameEn: p.tradeNameEn,
+      genericName: p.genericName === '-' ? '' : p.genericName,
+      manufacturer: p.manufacturer ?? '',
+      dosageStrength: p.dosageStrength ?? '',
+      dosageForm: p.dosageForm ?? '',
+      packageSize: p.packageSize ?? '',
+      category: p.category,
       barcode: p.barcode,
       salePrice: (p.salePriceMinor / 100).toFixed(2),
       costPrice: (p.costPriceMinor / 100).toFixed(2),
       reorderLevel: String(p.reorderLevel),
+      notes: p.notes ?? '',
       requiresRx: p.requiresRx,
     });
     setFeedback(null);
@@ -1880,6 +433,15 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
       branchId,
       actor,
       productId: editing.id,
+      tradeNameAr: editDraft.tradeNameAr,
+      tradeNameEn: editDraft.tradeNameEn,
+      genericName: editDraft.genericName,
+      manufacturer: editDraft.manufacturer,
+      dosageStrength: editDraft.dosageStrength,
+      dosageForm: editDraft.dosageForm,
+      packageSize: editDraft.packageSize,
+      category: editDraft.category,
+      notes: editDraft.notes,
       barcode: editDraft.barcode,
       salePriceMinor: Math.round(Number(editDraft.salePrice) * 100),
       costPriceMinor: Math.round(Number(editDraft.costPrice) * 100),
@@ -1962,18 +524,67 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
       )}
 
       {showForm && (
-        <form onSubmit={handleAdd} className="surface-panel rounded-lg p-5 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-          <input required placeholder={isAr ? 'الاسم التجاري بالعربية *' : 'Arabic Trade Name *'} value={form.tradeNameAr} onChange={(e) => setForm({ ...form, tradeNameAr: e.target.value })} className="h-9 px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
-          <input placeholder={isAr ? 'الاسم الإنجليزي' : 'English Trade Name'} value={form.tradeNameEn} onChange={(e) => setForm({ ...form, tradeNameEn: e.target.value })} className="h-9 px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
-          <input placeholder={isAr ? 'المادة الفعالة (INN)' : 'Generic Name'} value={form.genericName} onChange={(e) => setForm({ ...form, genericName: e.target.value })} className="h-9 px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
-          <input required placeholder={isAr ? 'الباركود *' : 'Barcode *'} value={form.barcode} onChange={(e) => setForm({ ...form, barcode: e.target.value })} className="h-9 px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-          <input required type="number" step="0.01" placeholder={isAr ? 'سعر البيع (SDG) *' : 'Sale Price (SDG) *'} value={form.salePrice} onChange={(e) => setForm({ ...form, salePrice: e.target.value })} className="h-9 px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-          <input type="number" step="0.01" placeholder={isAr ? 'سعر التكلفة (SDG)' : 'Cost Price (SDG)'} value={form.costPrice} onChange={(e) => setForm({ ...form, costPrice: e.target.value })} className="h-9 px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-          <label className="flex items-center gap-2 text-[var(--text-secondary)]">
-            <input type="checkbox" checked={form.requiresRx} onChange={(e) => setForm({ ...form, requiresRx: e.target.checked })} />
-            {isAr ? 'يتطلب وصفة طبية (Rx)' : 'Prescription Required (Rx)'}
-          </label>
-          <div className="md:col-span-2 flex justify-end">
+        <form onSubmit={handleAdd} className="surface-panel rounded-lg p-5 space-y-4 text-xs">
+          <div className="border-b border-[var(--border-hairline)] pb-2">
+            <h3 className="text-sm font-bold">{isAr ? 'تسجيل دواء / صنف جديد' : 'Register New Medicine'}</h3>
+            <p className="text-[11px] text-[var(--text-muted)]">
+              {isAr ? 'الحقول المميزة بعلامة (*) إلزامية. العملة المعتمدة: SDG.' : 'Fields marked with (*) are required. Currency: SDG.'}
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+            <FormField id="prod-ar" label={isAr ? 'الاسم التجاري (عربي)' : 'Arabic Trade Name'} required hint={isAr ? 'كما يظهر على العلبة أو الفاتورة' : 'Displayed on invoices and search'}>
+              <input id="prod-ar" required placeholder={isAr ? 'أدخل الاسم التجاري للدواء' : 'Enter trade name'} value={form.tradeNameAr} onChange={(e) => setForm({ ...form, tradeNameAr: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+            <FormField id="prod-en" label={isAr ? 'الاسم التجاري (إنجليزي)' : 'English Trade Name'}>
+              <input id="prod-en" placeholder={isAr ? 'مثال: Amoxil 500mg' : 'e.g. Amoxil 500mg'} value={form.tradeNameEn} onChange={(e) => setForm({ ...form, tradeNameEn: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" dir="ltr" />
+            </FormField>
+            <FormField id="prod-gen" label={isAr ? 'المادة الفعالة (Generic / INN)' : 'Active Ingredient (INN)'}>
+              <input id="prod-gen" placeholder={isAr ? 'أدخل اسم المادة الفعالة' : 'Enter active ingredient'} value={form.genericName} onChange={(e) => setForm({ ...form, genericName: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+            <FormField id="prod-mfg" label={isAr ? 'الشركة المصنعة' : 'Manufacturer'}>
+              <input id="prod-mfg" placeholder={isAr ? 'أدخل اسم الشركة المصنعة' : 'Enter manufacturer name'} value={form.manufacturer} onChange={(e) => setForm({ ...form, manufacturer: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+            <FormField id="prod-str" label={isAr ? 'التركيز / القوة' : 'Strength / Concentration'}>
+              <input id="prod-str" placeholder={isAr ? 'مثال: 500 mg' : 'e.g. 500 mg'} value={form.dosageStrength} onChange={(e) => setForm({ ...form, dosageStrength: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField id="prod-form" label={isAr ? 'الشكل الدوائي' : 'Dosage Form'}>
+              <select id="prod-form" value={form.dosageForm} onChange={(e) => setForm({ ...form, dosageForm: e.target.value })} className="h-9 w-full px-2.5 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+                <option value="أقراص / Tablets">{isAr ? 'أقراص (Tablets)' : 'Tablets'}</option>
+                <option value="كبسولات / Capsules">{isAr ? 'كبسولات (Capsules)' : 'Capsules'}</option>
+                <option value="شراب / Syrup">{isAr ? 'شراب (Syrup)' : 'Syrup'}</option>
+                <option value="حقن / Injection">{isAr ? 'حقن (Injection)' : 'Injection'}</option>
+                <option value="كريم / مرهم / Cream">{isAr ? 'كريم / مرهم (Cream/Ointment)' : 'Cream / Ointment'}</option>
+                <option value="قطرات / Drops">{isAr ? 'قطرات (Drops)' : 'Drops'}</option>
+                <option value="أخرى / Other">{isAr ? 'أخرى' : 'Other'}</option>
+              </select>
+            </FormField>
+            <FormField id="prod-bc" label={isAr ? 'الباركود' : 'Barcode'} required hint={isAr ? 'امسح بجهاز الباركود أو أدخل الرقم يدوياً' : 'Scan with reader or type manually'}>
+              <input id="prod-bc" required placeholder={isAr ? 'امسح الباركود أو أدخل الرقم يدوياً' : 'Scan or type barcode'} value={form.barcode} onChange={(e) => setForm({ ...form, barcode: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField id="prod-sell" label={isAr ? 'سعر البيع (SDG)' : 'Sale Price (SDG)'} required>
+              <input id="prod-sell" required type="number" min="0.01" step="0.01" placeholder="0.00" value={form.salePrice} onChange={(e) => setForm({ ...form, salePrice: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField id="prod-cost" label={isAr ? 'سعر التكلفة (SDG)' : 'Cost Price (SDG)'} hint={isAr ? 'افتراضياً 70% من سعر البيع إن تُرك فارغاً' : 'Defaults to 70% of sale price if empty'}>
+              <input id="prod-cost" type="number" min="0" step="0.01" placeholder="0.00" value={form.costPrice} onChange={(e) => setForm({ ...form, costPrice: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField id="prod-pkg" label={isAr ? 'حجم العبوة' : 'Package Size'}>
+              <input id="prod-pkg" placeholder={isAr ? 'مثال: 20 قرص / علبة' : 'e.g. 20 tabs / box'} value={form.packageSize} onChange={(e) => setForm({ ...form, packageSize: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+            <FormField id="prod-cat" label={isAr ? 'التصنيف الدوائي' : 'Category'}>
+              <input id="prod-cat" placeholder={isAr ? 'مثال: مضادات حيوية' : 'e.g. Antibiotics'} value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+            <FormField id="prod-reorder" label={isAr ? 'حد إعادة الطلب' : 'Reorder Threshold'} tooltip={isAr ? 'يظهر تنبيه عندما يقل المخزون عن هذا العدد' : 'Alert triggers when sellable stock drops below this'}>
+              <input id="prod-reorder" type="number" min="0" placeholder="10" value={form.reorderLevel} onChange={(e) => setForm({ ...form, reorderLevel: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField id="prod-notes" label={isAr ? 'ملاحظات إضافية' : 'Additional Notes'} className="md:col-span-3">
+              <input id="prod-notes" placeholder={isAr ? 'أدخل أي معلومات إضافية عن الدواء أو شروط التخزين' : 'Enter storage conditions or additional notes'} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
+            <label className="flex items-center gap-2 text-[var(--text-secondary)]">
+              <input type="checkbox" checked={form.requiresRx} onChange={(e) => setForm({ ...form, requiresRx: e.target.checked })} />
+              {isAr ? 'يتطلب وصفة طبية (Rx)' : 'Prescription Required (Rx)'}
+            </label>
             <button type="submit" className="h-9 px-5 rounded-md bg-[var(--accent)] text-white dark:text-[#0B1117] font-semibold cursor-pointer">
               {isAr ? 'حفظ الصنف' : 'Save Medicine'}
             </button>
@@ -1982,17 +593,40 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
       )}
 
       {editing && (
-        <form onSubmit={handleSaveEdit} className="surface-panel rounded-lg p-5 space-y-3 text-xs">
-          <div className="font-semibold text-sm">
+        <form onSubmit={handleSaveEdit} className="surface-panel rounded-lg p-5 space-y-4 text-xs">
+          <div className="font-semibold text-sm border-b border-[var(--border-hairline)] pb-2">
             {isAr ? `تعديل الصنف: ${editing.tradeNameAr}` : `Edit Medicine: ${editing.tradeNameEn}`}
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-            <input required value={editDraft.barcode} onChange={(e) => setEditDraft({ ...editDraft, barcode: e.target.value })} placeholder="Barcode" className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-            <input required type="number" step="0.01" value={editDraft.salePrice} onChange={(e) => setEditDraft({ ...editDraft, salePrice: e.target.value })} placeholder="Sale Price SDG" className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-            <input required type="number" step="0.01" value={editDraft.costPrice} onChange={(e) => setEditDraft({ ...editDraft, costPrice: e.target.value })} placeholder="Cost Price SDG" className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
-            <input required type="number" min="0" value={editDraft.reorderLevel} onChange={(e) => setEditDraft({ ...editDraft, reorderLevel: e.target.value })} placeholder="Reorder Level" className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+            <FormField label={isAr ? 'الاسم التجاري (عربي)' : 'Arabic Trade Name'} required>
+              <input required value={editDraft.tradeNameAr} onChange={(e) => setEditDraft({ ...editDraft, tradeNameAr: e.target.value })} placeholder={isAr ? 'أدخل الاسم التجاري للدواء' : 'Enter trade name'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+            <FormField label={isAr ? 'المادة الفعالة' : 'Active Ingredient'}>
+              <input value={editDraft.genericName} onChange={(e) => setEditDraft({ ...editDraft, genericName: e.target.value })} placeholder={isAr ? 'أدخل اسم المادة الفعالة' : 'Active ingredient'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+            <FormField label={isAr ? 'الشركة المصنعة' : 'Manufacturer'}>
+              <input value={editDraft.manufacturer} onChange={(e) => setEditDraft({ ...editDraft, manufacturer: e.target.value })} placeholder={isAr ? 'أدخل اسم الشركة المصنعة' : 'Manufacturer'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
+            <FormField label={isAr ? 'التركيز' : 'Strength'}>
+              <input value={editDraft.dosageStrength} onChange={(e) => setEditDraft({ ...editDraft, dosageStrength: e.target.value })} placeholder="500 mg" className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField label={isAr ? 'الباركود' : 'Barcode'} required>
+              <input required value={editDraft.barcode} onChange={(e) => setEditDraft({ ...editDraft, barcode: e.target.value })} placeholder={isAr ? 'امسح الباركود أو أدخل الرقم يدوياً' : 'Barcode'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField label={isAr ? 'سعر البيع (SDG)' : 'Sale Price (SDG)'} required>
+              <input required type="number" step="0.01" min="0.01" value={editDraft.salePrice} onChange={(e) => setEditDraft({ ...editDraft, salePrice: e.target.value })} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField label={isAr ? 'سعر التكلفة (SDG)' : 'Cost Price (SDG)'} required>
+              <input required type="number" step="0.01" min="0" value={editDraft.costPrice} onChange={(e) => setEditDraft({ ...editDraft, costPrice: e.target.value })} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField label={isAr ? 'حد إعادة الطلب' : 'Reorder Level'} required>
+              <input required type="number" min="0" value={editDraft.reorderLevel} onChange={(e) => setEditDraft({ ...editDraft, reorderLevel: e.target.value })} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] font-mono" dir="ltr" />
+            </FormField>
+            <FormField label={isAr ? 'ملاحظات' : 'Notes'}>
+              <input value={editDraft.notes} onChange={(e) => setEditDraft({ ...editDraft, notes: e.target.value })} placeholder={isAr ? 'ملاحظات إضافية' : 'Additional notes'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
+            </FormField>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
             <label className="flex items-center gap-2 text-[var(--text-secondary)]">
               <input type="checkbox" checked={editDraft.requiresRx} onChange={(e) => setEditDraft({ ...editDraft, requiresRx: e.target.checked })} />
               {isAr ? 'يتطلب وصفة طبية (Rx)' : 'Prescription Required (Rx)'}

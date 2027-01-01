@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  ensureInitialSystemAdmin,
+  loadAllSystemAdmins,
+  saveAllSystemAdmins,
+  SYSTEM_ADMINS_STORAGE_KEY,
+} from './adminAuthStore';
+import { SYSTEM_BRAND } from './brandingStore';
+import { loadErpState, migrateErpStateToLatest, saveErpState } from './erpStore';
+import { createCleanProductionErpState, ERP_SCHEMA_VERSION } from './seedData';
+import { APP_VERSION } from './updaterStore';
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? map.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, String(value));
+    },
+  };
+}
+
+test('V1.0.0 official release version metadata is consistent', () => {
+  assert.equal(APP_VERSION, '1.0.0');
+  assert.equal(SYSTEM_BRAND.version, '1.0.0');
+  assert.equal(SYSTEM_BRAND.releaseType, 'Official Stable Release');
+  assert.equal(SYSTEM_BRAND.releaseChannel, 'Production');
+});
+
+test('clean production state contains zero demo or sample business records', () => {
+  const clean = createCleanProductionErpState();
+  assert.equal(clean.schemaVersion, ERP_SCHEMA_VERSION);
+  assert.equal(clean.organizations.length, 1);
+  assert.equal(clean.branches.length, 1);
+  assert.equal(clean.employees.length, 0);
+  assert.equal(clean.products.length, 0);
+  assert.equal(clean.batches.length, 0);
+  assert.equal(clean.movements.length, 0);
+  assert.equal(clean.suppliers.length, 0);
+  assert.equal(clean.customers.length, 0);
+  assert.equal(clean.prescriptions.length, 0);
+  assert.equal(clean.purchases.length, 0);
+  assert.equal(clean.purchaseReturns?.length ?? 0, 0);
+  assert.equal(clean.sales.length, 0);
+  assert.equal(clean.salesReturns?.length ?? 0, 0);
+  assert.equal(clean.branchTransfers?.length ?? 0, 0);
+  assert.equal(clean.exchangeRates?.length ?? 0, 0);
+  assert.equal(clean.shiftHistory?.length ?? 0, 0);
+  assert.equal(clean.vouchers?.length ?? 0, 0);
+  assert.equal(clean.journals.length, 0);
+  assert.equal(clean.banks.length, 0);
+  assert.equal(clean.auditLogs.length, 0);
+  assert.equal(clean.outbox.length, 0);
+  assert.equal(clean.medicalInstitutions?.length ?? 0, 0);
+  assert.equal(clean.medicalContractRules?.length ?? 0, 0);
+  assert.equal(clean.medicalClaims?.length ?? 0, 0);
+  assert.equal(clean.medicalClaimSubmissions?.length ?? 0, 0);
+  assert.equal(clean.medicalClaimPayments?.length ?? 0, 0);
+  assert.equal(clean.cashboxes.length, 1);
+  assert.equal(clean.cashboxes[0].isShiftOpen, false);
+  assert.equal(clean.cashboxes[0].shiftOpenedAt, null);
+  assert.equal(clean.receiptSeq, 1);
+  assert.equal(clean.journalSeq, 1);
+  assert.equal(clean.purchaseSeq, 1);
+  assert.equal(clean.claimSeq, 1);
+
+  const codes = new Set(clean.accounts.map((a) => a.code));
+  for (const required of ['1010', '1020', '1100', '1120', '1200', '2010', '3010', '4010', '5010', '5100']) {
+    assert.equal(codes.has(required), true, `Missing required GL account ${required}`);
+  }
+});
+
+test('fresh install loadErpState returns clean empty state and does not inject medical contracts', () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = createMemoryStorage();
+  try {
+    const fresh = loadErpState();
+    assert.equal(fresh.products.length, 0);
+    assert.equal(fresh.customers.length, 0);
+    assert.equal(fresh.suppliers.length, 0);
+    assert.equal(fresh.employees.length, 0);
+    assert.equal(fresh.banks.length, 0);
+    assert.equal(fresh.journals.length, 0);
+    assert.equal(fresh.auditLogs.length, 0);
+    assert.equal(fresh.medicalInstitutions?.length ?? 0, 0);
+    assert.equal(fresh.medicalContractRules?.length ?? 0, 0);
+
+    // Calling migrateErpStateToLatest on an existing v3 clean state must NOT seed contracts
+    const remigrated = migrateErpStateToLatest(fresh);
+    assert.equal(remigrated.medicalInstitutions?.length ?? 0, 0);
+    assert.equal(remigrated.medicalContractRules?.length ?? 0, 0);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('existing saved production records are preserved untouched on reload', () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = createMemoryStorage();
+  try {
+    const state = createCleanProductionErpState();
+    state.organizations[0].nameAr = 'صيدلية الأمل الإنتاجية';
+    state.organizations[0].nameEn = 'Al-Amal Production Pharmacy';
+    state.customers.push({
+      id: 'cus-real-1',
+      orgId: state.organizations[0].id,
+      fullName: 'Real Customer',
+      phone: '+249 91 000 0001',
+      insuranceProvider: 'None',
+      creditLimitMinor: 100000,
+      balanceMinor: 0,
+    });
+    saveErpState(state);
+
+    const reloaded = loadErpState();
+    assert.equal(reloaded.organizations[0].nameEn, 'Al-Amal Production Pharmacy');
+    assert.equal(reloaded.customers.length, 1);
+    assert.equal(reloaded.customers[0].id, 'cus-real-1');
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('ensureInitialSystemAdmin creates initial admin once and never overwrites completed admin', () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = createMemoryStorage();
+  try {
+    const first = ensureInitialSystemAdmin({ orgId: 'org-main', branchId: 'br-main-01' });
+    assert.equal(first.username, 'admin');
+    assert.equal(first.mustChangePassword, true);
+    assert.equal(first.initialSetupCompleted, false);
+
+    // Simulate completed setup with custom username
+    const completed = {
+      ...first,
+      username: 'pharmacy_owner',
+      mustChangePassword: false,
+      initialSetupCompleted: true,
+      setupCompletedAt: '2026-12-30T10:00:00.000Z',
+    };
+    saveAllSystemAdmins([completed]);
+
+    // Subsequent app launches/updates must never reset or recreate default admin
+    const afterUpdate = ensureInitialSystemAdmin({ orgId: 'org-main', branchId: 'br-main-01' });
+    assert.equal(afterUpdate.username, 'pharmacy_owner');
+    assert.equal(afterUpdate.initialSetupCompleted, true);
+    assert.equal(afterUpdate.mustChangePassword, false);
+    assert.equal(loadAllSystemAdmins().length, 1);
+    assert.ok(globalThis.localStorage.getItem(SYSTEM_ADMINS_STORAGE_KEY));
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});

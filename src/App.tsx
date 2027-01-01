@@ -68,6 +68,15 @@ import {
   updateEmployeeAccount,
 } from './store/erpStore';
 import {
+  applyFontScaleToDocument,
+  clearUserFontScaleOverride,
+  FontScalePreference,
+  loadAdminDefaultFontScale,
+  loadFontScalePreference,
+  saveAdminDefaultFontScale,
+  saveUserFontScale,
+} from './store/fontScaleStore';
+import {
   canAccessModule,
   resolveEffectivePermissions,
 } from './store/permissions';
@@ -136,10 +145,10 @@ export default function App() {
   const [session, setSession] = useState<Session | null>(() => {
     if (!isDesktopRuntime && import.meta.env.DEV) {
       const initialOrg = loadErpState().organizations[0];
-      const orgId = initialOrg?.id || 'org-nile';
+      const orgId = initialOrg?.id || 'org-main';
       return {
         orgId,
-        branchId: resolveDefaultLocationId(loadErpState(), orgId) || 'br-krt-01',
+        branchId: resolveDefaultLocationId(loadErpState(), orgId) || 'br-main-01',
         userId: 'dev-preview-owner',
         username: 'admin-preview',
         fullName: 'معاينة مدير النظام (Windows)',
@@ -161,7 +170,7 @@ export default function App() {
         isSysAdm && (parsed.initialSetupCompleted === false || isInitialAdminSetupRequired(parsed.userId));
       return {
         orgId: parsed.orgId,
-        branchId: parsed.branchId || 'br-krt-01',
+        branchId: parsed.branchId || 'br-main-01',
         userId: parsed.userId,
         username: parsed.username,
         fullName: parsed.fullName || parsed.username,
@@ -184,6 +193,12 @@ export default function App() {
     return saved && compareSemver(saved, APP_VERSION) > 0 ? saved : null;
   });
   const [branding, setBranding] = useState<PharmacyBranding>(() => loadBranding());
+  const [adminDefaultFontScale, setAdminDefaultFontScale] = useState<number>(() => loadAdminDefaultFontScale());
+  const [fontScalePref, setFontScalePref] = useState<FontScalePreference>(() => {
+    const initial = loadFontScalePreference(session?.userId);
+    applyFontScaleToDocument(initial.scale);
+    return initial;
+  });
   const [showBrandingModal, setShowBrandingModal] = useState(false);
   const [activeModule, setActiveModule] = useState<ErpModuleId>('dashboard');
   const [activeInventoryTab, setActiveInventoryTab] = useState<InventoryTabId>('overview');
@@ -199,6 +214,16 @@ export default function App() {
   const isAr = language === 'ar';
 
   useEffect(() => {
+    const nextPref = loadFontScalePreference(session?.userId);
+    setFontScalePref(nextPref);
+    setAdminDefaultFontScale(loadAdminDefaultFontScale());
+  }, [session?.userId]);
+
+  useEffect(() => {
+    applyFontScaleToDocument(fontScalePref.scale);
+  }, [fontScalePref.scale]);
+
+  useEffect(() => {
     const html = document.documentElement;
     html.lang = language;
     html.dir = isAr ? 'rtl' : 'ltr';
@@ -210,6 +235,33 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [language, theme, sidebarCollapsed, isAr, branding.accentPreset]);
+
+  const handleChangeFontScale = (scale: number) => {
+    const next = saveUserFontScale(session?.userId, scale);
+    setFontScalePref(next);
+    if (!session?.userId) {
+      setAdminDefaultFontScale(next.scale);
+    }
+  };
+
+  const handleSaveAdminDefaultFontScale = (scale: number) => {
+    const saved = saveAdminDefaultFontScale(scale);
+    setAdminDefaultFontScale(saved.scale);
+    if (session?.userId) {
+      const next = clearUserFontScaleOverride(session.userId);
+      setFontScalePref(next);
+    } else {
+      setFontScalePref(saved);
+    }
+  };
+
+  const handleResetFontScaleToDefault = () => {
+    if (session?.userId) {
+      setFontScalePref(clearUserFontScaleOverride(session.userId));
+    } else {
+      setFontScalePref(loadFontScalePreference(null));
+    }
+  };
 
   const handleUpdateBranding = (next: PharmacyBranding) => {
     setBranding(next);
@@ -253,8 +305,8 @@ export default function App() {
   useEffect(() => {
     if (!isDesktopRuntime) return;
     void refreshLicenseStatus();
-    const initialOrgId = erpState.organizations[0]?.id ?? 'org-nile';
-    const initialBranchId = resolveDefaultLocationId(erpState, initialOrgId) || 'br-krt-01';
+    const initialOrgId = erpState.organizations[0]?.id ?? 'org-main';
+    const initialBranchId = resolveDefaultLocationId(erpState, initialOrgId) || 'br-main-01';
     ensureInitialSystemAdmin({ orgId: initialOrgId, branchId: initialBranchId });
     void nativeAuthEnsureInitialAdmin(initialOrgId);
   }, [isDesktopRuntime]);
@@ -454,10 +506,10 @@ export default function App() {
               type="button"
               onClick={() => {
                 if (!session) {
-                  const orgId = erpState.organizations[0]?.id || 'org-nile';
+                  const orgId = erpState.organizations[0]?.id || 'org-main';
                   setSession({
                     orgId,
-                    branchId: resolveDefaultLocationId(erpState, orgId) || 'br-krt-01',
+                    branchId: resolveDefaultLocationId(erpState, orgId) || 'br-main-01',
                     userId: 'dev-preview-owner',
                     username: 'admin-preview',
                     fullName: isAr ? 'معاينة مدير النظام (Windows)' : 'System Admin Preview (Windows)',
@@ -532,7 +584,7 @@ export default function App() {
   // before granting access to the dashboard, POS, inventory, accounting, or any other module.
   const needsAdminInitialSetup =
     session.isSystemAdmin &&
-    session.userId !== 'dev-preview-owner' &&
+    !(import.meta.env.DEV && !isDesktopRuntime && session.userId === 'dev-preview-owner') &&
     (session.initialSetupCompleted === false ||
       (!isDesktopRuntime && isInitialAdminSetupRequired(session.userId)));
   if (session.mustChangePassword || needsAdminInitialSetup) {
@@ -739,8 +791,8 @@ export default function App() {
           t={{
             ...t,
             phaseTag: isAr
-              ? `الإصدار الاحترافي الآمن · v${APP_VERSION}`
-              : `Hardened Professional Suite · v${APP_VERSION}`,
+              ? `إصدار إنتاجي رسمي · V${APP_VERSION}`
+              : `Official Stable Release · V${APP_VERSION}`,
           }}
           branding={branding}
           brandTitle={resolveBrandName(branding, org, language)}
@@ -827,7 +879,17 @@ export default function App() {
                   />
                 )}
                 {effectiveModule === 'reports' && (
-                  <ReportsView state={erpState} language={language} orgId={org.id} branding={branding} />
+                  <ReportsView
+                    state={erpState}
+                    language={language}
+                    orgId={org.id}
+                    branchId={activeBranch.id}
+                    actor={session.username}
+                    permissions={effectivePermissions}
+                    isSystemAdmin={session.isSystemAdmin}
+                    branding={branding}
+                    onUpdateState={handleUpdateState}
+                  />
                 )}
                 {effectiveModule === 'settings' && (
                   <SettingsView
@@ -843,6 +905,11 @@ export default function App() {
                     permissions={effectivePermissions}
                     branding={branding}
                     initialSection={activeSettingsSection}
+                    fontScalePref={fontScalePref}
+                    adminDefaultFontScale={adminDefaultFontScale}
+                    onChangeFontScale={handleChangeFontScale}
+                    onSaveAdminDefaultFontScale={handleSaveAdminDefaultFontScale}
+                    onResetFontScaleToDefault={handleResetFontScaleToDefault}
                     onOpenBranding={
                       session.isSystemAdmin || canManageOrgBranding(session.roleId)
                         ? () => setShowBrandingModal(true)

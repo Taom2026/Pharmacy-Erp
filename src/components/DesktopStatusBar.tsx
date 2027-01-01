@@ -30,7 +30,7 @@ export function DesktopStatusBar({
         <span>
           {isNative
             ? (isAr ? 'SQLite محلي (Tauri v2)' : 'Local SQLite (Tauri v2)')
-            : (isAr ? 'معاينة ويب · مخزن محلي تجريبي' : 'Web Preview · Local Sandbox Store')}
+            : (isAr ? 'تخزين محلي (المتصفح)' : 'Local Browser Storage')}
         </span>
         <span className="hidden sm:inline text-[var(--text-muted)]" aria-hidden="true">·</span>
         <span className="hidden sm:inline font-mono text-[var(--text-muted)]" dir="ltr">
@@ -48,7 +48,7 @@ export function DesktopStatusBar({
           {lastSyncAt ? lastSyncAt.slice(11, 19) : isAr ? 'لم تتم' : 'Never'}
         </span>
         <span className="text-[var(--text-muted)]" aria-hidden="true">·</span>
-        <span>v{APP_VERSION}</span>
+        <span>V{APP_VERSION}</span>
       </div>
     </footer>
   );

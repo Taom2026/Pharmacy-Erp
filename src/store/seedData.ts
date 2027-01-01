@@ -6,6 +6,114 @@ import {
 
 export const ERP_SCHEMA_VERSION = 3;
 
+/**
+ * Clean, empty production state for fresh V1.0.0 installations.
+ * Contains ONLY the structural minimum required to operate:
+ * - Single neutral organization and main branch location
+ * - Standard double-entry Chart of Accounts (1010..5100)
+ * - Single empty primary cashbox (shift closed)
+ * ZERO demo medicines, batches, customers, suppliers, employees, sales, purchases,
+ * bank accounts, journals, prescriptions, medical contracts, exchange rates, or audit logs.
+ */
+export function createCleanProductionErpState(): ErpState {
+  const now = new Date().toISOString();
+  const orgId = 'org-main';
+  const branchId = 'br-main-01';
+
+  return {
+    schemaVersion: ERP_SCHEMA_VERSION,
+    features: {
+      multiBranchEnabled: false,
+      defaultLocationId: branchId,
+      updatedAt: now,
+      updatedBy: 'system-init',
+    },
+    organizations: [
+      {
+        id: orgId,
+        nameAr: 'نظام إدارة الصيدليات',
+        nameEn: 'Pharmacy Management System',
+        defaultCurrency: 'SDG',
+        licenseTier: 'annual',
+        maxBranches: 10,
+        maxUsers: 40,
+        createdAt: now,
+      },
+    ],
+    branches: [
+      {
+        id: branchId,
+        orgId,
+        code: 'MAIN-01',
+        nameAr: 'الفرع الرئيسي',
+        nameEn: 'Main Branch',
+        city: '',
+        branchDbId: 'branch_erp.db',
+        timezone: 'Africa/Khartoum',
+        isActive: true,
+      },
+    ],
+    employees: [],
+    products: [],
+    batches: [],
+    movements: [],
+    suppliers: [],
+    customers: [],
+    prescriptions: [],
+    purchases: [],
+    purchaseReturns: [],
+    sales: [],
+    salesReturns: [],
+    branchTransfers: [],
+    exchangeRates: [],
+    shiftHistory: [],
+    vouchers: [],
+    accounts: [
+      { id: 'acc-1010', orgId, code: '1010', nameAr: 'الصندوق النقدي — الفرع', nameEn: 'Cashbox — Branch', type: 'asset' },
+      { id: 'acc-1020', orgId, code: '1020', nameAr: 'البنك (حساب جاري SDG)', nameEn: 'Bank Account (SDG)', type: 'asset' },
+      { id: 'acc-1100', orgId, code: '1100', nameAr: 'العملاء (المدينون)', nameEn: 'Accounts Receivable', type: 'asset' },
+      buildMedicalReceivableAccount(orgId, 'main'),
+      { id: 'acc-1200', orgId, code: '1200', nameAr: 'مخزون الأدوية', nameEn: 'Medicine Inventory', type: 'asset' },
+      { id: 'acc-2010', orgId, code: '2010', nameAr: 'الموردون (الدائنون)', nameEn: 'Accounts Payable', type: 'liability' },
+      { id: 'acc-3010', orgId, code: '3010', nameAr: 'رأس المال', nameEn: 'Owner Equity / Capital', type: 'equity' },
+      { id: 'acc-4010', orgId, code: '4010', nameAr: 'إيرادات المبيعات', nameEn: 'Sales Revenue', type: 'revenue' },
+      { id: 'acc-5010', orgId, code: '5010', nameAr: 'تكلفة البضاعة المباعة', nameEn: 'Cost of Goods Sold', type: 'expense' },
+      { id: 'acc-5100', orgId, code: '5100', nameAr: 'مصروفات تشغيلية', nameEn: 'Operating Expenses', type: 'expense' },
+    ],
+    journals: [],
+    cashboxes: [
+      {
+        id: 'cb-main-1',
+        orgId,
+        branchId,
+        nameAr: 'الخزنة الرئيسية',
+        nameEn: 'Main Cash Vault',
+        glAccountId: 'acc-1010',
+        isPrimary: true,
+        isActive: true,
+        isShiftOpen: false,
+        shiftOpenedAt: null,
+      },
+    ],
+    banks: [],
+    auditLogs: [],
+    outbox: [],
+    medicalInstitutions: [],
+    medicalContractRules: [],
+    medicalClaims: [],
+    medicalClaimSubmissions: [],
+    medicalClaimPayments: [],
+    lastSyncAt: null,
+    receiptSeq: 1,
+    journalSeq: 1,
+    purchaseSeq: 1,
+    claimSeq: 1,
+  };
+}
+
+/**
+ * @deprecated Unit-test fixture ONLY. Never imported or executed in production runtime builds.
+ */
 export function createInitialErpState(): ErpState {
   const now = '2026-12-24T08:00:00.000Z';
   const nileContracts = createDefaultMedicalContractsForOrg('org-nile', 'system-seed', now);

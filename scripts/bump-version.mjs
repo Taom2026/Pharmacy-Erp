@@ -102,6 +102,10 @@ function main() {
 
   const changed = [];
 
+  if (updateJsonVersion('package.json', nextVersion)) {
+    changed.push('package.json');
+  }
+
   if (updateJsonVersion('src-tauri/tauri.conf.json', nextVersion)) {
     changed.push('src-tauri/tauri.conf.json');
   }

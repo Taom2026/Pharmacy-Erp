@@ -66,7 +66,7 @@ export function LoginScreen({
 
   const handleFailure = (attemptedUsername: string, customError?: string) => {
     const rl = recordLoginFailure();
-    const defaultOrgId = primaryOrg?.id ?? 'org-nile';
+    const defaultOrgId = primaryOrg?.id ?? 'org-main';
     const defaultBranchId = resolveDefaultLocationId(state, defaultOrgId);
     onAuthEvent?.({
       orgId: defaultOrgId,
@@ -124,7 +124,7 @@ export function LoginScreen({
           const adm = nativeRes.data.account;
           const orgId = adm.orgId && state.organizations.some((o) => o.id === adm.orgId)
             ? adm.orgId
-            : (primaryOrg?.id ?? 'org-nile');
+            : (primaryOrg?.id ?? 'org-main');
           const branchId = resolveDefaultLocationId(state, orgId);
           resetLoginAttempts();
           onAuthEvent?.({
@@ -161,7 +161,7 @@ export function LoginScreen({
           const adminAccount = adminCheck.account;
           const orgId = state.organizations.some((o) => o.id === adminAccount.orgId)
             ? adminAccount.orgId
-            : (primaryOrg?.id ?? 'org-nile');
+            : (primaryOrg?.id ?? 'org-main');
           const branchId = isMultiBranchEnabled(state) && state.branches.some((b) => b.id === adminAccount.branchId && b.orgId === orgId)
             ? adminAccount.branchId
             : resolveDefaultLocationId(state, orgId);
@@ -198,7 +198,7 @@ export function LoginScreen({
         if (valid) {
           const orgId = state.organizations.some((o) => o.id === emp.orgId)
             ? emp.orgId
-            : (primaryOrg?.id ?? 'org-nile');
+            : (primaryOrg?.id ?? 'org-main');
           const assignedLoc = emp.assignedLocationId || emp.branchId;
           const branchId =
             isMultiBranchEnabled(state) && state.branches.some((b) => b.id === assignedLoc && b.orgId === orgId)
@@ -335,6 +335,12 @@ export function LoginScreen({
               : isAr ? 'تسجيل الدخول' : 'Log In'}
           </button>
         </form>
+
+        {branding.showVersionBadge && (
+          <div className="text-center text-[11px] text-[var(--text-muted)] font-mono tabular-nums" dir="ltr">
+            V{SYSTEM_BRAND.version} · {SYSTEM_BRAND.releaseChannel}
+          </div>
+        )}
       </div>
     </div>
   );

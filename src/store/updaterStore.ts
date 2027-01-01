@@ -5,7 +5,7 @@ import {
 
 export type UpdateChannel = 'stable' | 'beta';
 
-export const APP_VERSION = '0.4.9';
+export const APP_VERSION = '1.0.0';
 export const UPDATER_STORAGE_KEY = 'pharmacy_erp_updater_v1';
 export const DEFAULT_GITHUB_RELEASES_URL =
   'https://api.github.com/repos/Taom2026/Pharmacy-Erp/releases/latest';

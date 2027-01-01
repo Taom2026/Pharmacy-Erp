@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
-import { Activity, Barcode, Download, FileCheck2, GitBranch, HardDrive, KeyRound, Keyboard, Lock, Palette, Printer, RefreshCw, RotateCcw, ShieldCheck, Upload, Users } from 'lucide-react';
+import { Activity, Barcode, Download, FileCheck2, GitBranch, HardDrive, KeyRound, Keyboard, Lock, Palette, Printer, RefreshCw, ShieldCheck, Type, Upload, Users } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
 import { AuditLogPanel } from './AuditLogPanel';
 import { BarcodeScannerSettings } from './BarcodeScannerSettings';
 import { CloudUpdatesCard } from './CloudUpdatesCard';
+import { FontSizeSettingsCard } from './FontSizeSettingsCard';
 import { LicensingSettingsCard } from './LicensingSettingsCard';
 import { MedicalContractsSettingsPanel } from './MedicalContractsSettingsPanel';
 import { PrinterSettings } from './PrinterSettings';
@@ -11,6 +12,7 @@ import { PrintDocumentFooter, PrintDocumentHeader } from './PrintDocumentFrame';
 import { UserManagementPanel } from './UserManagementPanel';
 import { StoredAdminAccount } from '../../store/adminAuthStore';
 import { DEFAULT_BRANDING, PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../../store/brandingStore';
+import { FontScalePreference, formatFontScalePercent } from '../../store/fontScaleStore';
 import { loadHardwareSettings } from '../../store/hardwareStore';
 import { APP_VERSION } from '../../store/updaterStore';
 import { HardwareSettings } from '../../types/hardware';
@@ -25,13 +27,14 @@ import {
 import {
   computeAccountBalanceMinor,
   isMultiBranchEnabled,
-  resetErpState,
   restoreErpStateFromJson,
   runOutboxSync,
   runSystemIntegrityAudit,
   setMultiBranchMode,
   SystemIntegrityReport,
 } from '../../store/erpStore';
+import { PeriodAuditReportsPanel } from './PeriodAuditReportsPanel';
+import { formatBankAppLabel, maskAccountNumber } from '../../store/auditReportsHelper';
 import { canAccessAuditLog } from '../../store/permissions';
 import { getPaymentMethodLabel } from '../../store/paymentsHelper';
 import { ErpState, Language, PermissionId, Theme } from '../../types/erp';
@@ -41,13 +44,47 @@ interface ReportsProps {
   state: ErpState;
   language: Language;
   orgId: string;
+  branchId?: string;
+  actor?: string;
+  permissions?: Set<PermissionId>;
+  isSystemAdmin?: boolean;
   branding?: PharmacyBranding;
+  onUpdateState?: (next: ErpState) => void;
 }
 
-type ReportTab = 'trial_balance' | 'income_statement' | 'balance_sheet' | 'inventory_valuation' | 'analytics';
+type ReportTab =
+  | 'trial_balance'
+  | 'income_statement'
+  | 'balance_sheet'
+  | 'inventory_valuation'
+  | 'analytics'
+  | 'sales_audit'
+  | 'purchases_audit'
+  | 'detailed_reports';
 
-export function ReportsView({ state, language, orgId, branding }: ReportsProps) {
+export function ReportsView({
+  state,
+  language,
+  orgId,
+  branchId,
+  actor,
+  permissions,
+  isSystemAdmin = false,
+  branding,
+  onUpdateState,
+}: ReportsProps) {
   const isAr = language === 'ar';
+  const permArray = permissions ? Array.from(permissions) : [];
+  const canAuditPeriod = isSystemAdmin || (permissions ? permissions.has('reports.audit_period') : false);
+  const canViewDetailed =
+    canAuditPeriod || (permissions ? permissions.has('reports.view_employee_tx') : false);
+  const canViewFullAccount =
+    isSystemAdmin ||
+    (permissions
+      ? permissions.has('banks.edit') ||
+        permissions.has('banks.delete') ||
+        permissions.has('accounting.view_statements')
+      : false);
   const [activeTab, setActiveTab] = useState<ReportTab>('trial_balance');
   const accounts = state.accounts.filter((a) => a.orgId === orgId);
 
@@ -166,7 +203,7 @@ export function ReportsView({ state, language, orgId, branding }: ReportsProps) 
     bank: { count: 0, totalMinor: 0 },
     credit: { count: 0, totalMinor: 0 },
   };
-  const bankAggMap = new Map<string, { bankName: string; count: number; totalMinor: number }>();
+  const bankAggMap = new Map<string, { bankName: string; holderName?: string; acctMasked: string; count: number; totalMinor: number }>();
   for (const inv of orgSales) {
     const activeEntries = (inv.payments ?? []).filter((p) => p.status !== 'reversed');
     if (activeEntries.length > 0) {
@@ -179,11 +216,15 @@ export function ReportsView({ state, language, orgId, branding }: ReportsProps) 
         }
         if (p.paymentMethod === 'bank') {
           const key = p.bankId ?? 'unspecified';
-          const bankName =
-            p.bankNameSnapshot ||
-            (p.bankId ? state.banks.find((b) => b.id === p.bankId)?.bankName : undefined) ||
-            (isAr ? 'بنك غير محدد' : 'Unspecified Bank');
-          const prev = bankAggMap.get(key) ?? { bankName, count: 0, totalMinor: 0 };
+          const bankObj = p.bankId ? state.banks.find((b) => b.id === p.bankId) : undefined;
+          const bankName = formatBankAppLabel(bankObj, p.bankNameSnapshot, language);
+          const prev = bankAggMap.get(key) ?? {
+            bankName,
+            holderName: bankObj?.accountHolderName,
+            acctMasked: maskAccountNumber(bankObj?.accountNumber, canViewFullAccount),
+            count: 0,
+            totalMinor: 0,
+          };
           prev.count += 1;
           prev.totalMinor += p.amountMinor;
           bankAggMap.set(key, prev);
@@ -194,10 +235,15 @@ export function ReportsView({ state, language, orgId, branding }: ReportsProps) 
       methodAgg[inv.paymentMethod].count += 1;
       methodAgg[inv.paymentMethod].totalMinor += amt;
       if (inv.paymentMethod === 'bank' && inv.bankId) {
-        const bankName =
-          state.banks.find((b) => b.id === inv.bankId)?.bankName ||
-          (isAr ? 'بنك غير محدد' : 'Unspecified Bank');
-        const prev = bankAggMap.get(inv.bankId) ?? { bankName, count: 0, totalMinor: 0 };
+        const bankObj = state.banks.find((b) => b.id === inv.bankId);
+        const bankName = formatBankAppLabel(bankObj, null, language);
+        const prev = bankAggMap.get(inv.bankId) ?? {
+          bankName,
+          holderName: bankObj?.accountHolderName,
+          acctMasked: maskAccountNumber(bankObj?.accountNumber, canViewFullAccount),
+          count: 0,
+          totalMinor: 0,
+        };
         prev.count += 1;
         prev.totalMinor += amt;
         bankAggMap.set(inv.bankId, prev);
@@ -223,6 +269,15 @@ export function ReportsView({ state, language, orgId, branding }: ReportsProps) 
   const topProducts = Array.from(topProductsMap.values()).sort((a, b) => b.revenueMinor - a.revenueMinor).slice(0, 8);
 
   const tabs: { id: ReportTab; label: string }[] = [
+    ...(canAuditPeriod
+      ? [
+          { id: 'sales_audit' as const, label: isAr ? 'تدقيق المبيعات' : 'Sales Audit' },
+          { id: 'purchases_audit' as const, label: isAr ? 'تدقيق المشتريات' : 'Purchases Audit' },
+        ]
+      : []),
+    ...(canViewDetailed
+      ? [{ id: 'detailed_reports' as const, label: isAr ? 'التقارير التفصيلية والتحويلات' : 'Detailed & Transfers' }]
+      : []),
     { id: 'trial_balance', label: isAr ? 'ميزان المراجعة' : 'Trial Balance' },
     { id: 'income_statement', label: isAr ? 'قائمة الدخل (P&L)' : 'Income Statement (P&L)' },
     { id: 'balance_sheet', label: isAr ? 'الميزانية العمومية' : 'Balance Sheet' },
@@ -265,6 +320,21 @@ export function ReportsView({ state, language, orgId, branding }: ReportsProps) 
           {isAr ? 'طباعة التقرير' : 'Print'}
         </button>
       </div>
+
+      {(activeTab === 'sales_audit' || activeTab === 'purchases_audit' || activeTab === 'detailed_reports') && (
+        <PeriodAuditReportsPanel
+          mode={activeTab}
+          state={state}
+          language={language}
+          orgId={orgId}
+          branchId={branchId}
+          actor={actor}
+          permissions={permArray}
+          isSystemAdmin={isSystemAdmin}
+          branding={branding}
+          onUpdateState={onUpdateState}
+        />
+      )}
 
       {activeTab === 'trial_balance' && (
         <section className="surface-panel rounded-lg overflow-hidden">
@@ -674,8 +744,15 @@ export function ReportsView({ state, language, orgId, branding }: ReportsProps) 
                       {isAr ? 'تفصيل مدفوعات "بنكي" حسب البنك' : 'Bank Breakdown'}
                     </div>
                     {bankBreakdown.map((bk) => (
-                      <div key={bk.bankName} className="flex justify-between text-[11px]">
-                        <span>{bk.bankName} ({bk.count})</span>
+                      <div key={`${bk.bankName}-${bk.acctMasked}`} className="flex justify-between items-start gap-2 text-[11px]">
+                        <div>
+                          <div className="font-medium">{bk.bankName} ({bk.count})</div>
+                          {(bk.holderName || bk.acctMasked !== '—') && (
+                            <div className="text-[10px] text-[var(--text-muted)] font-mono" dir="ltr">
+                              {bk.holderName ? `${bk.holderName} · ` : ''}{bk.acctMasked}
+                            </div>
+                          )}
+                        </div>
                         <span className="font-mono tabular-nums font-semibold" dir="ltr">{formatMoneyMinor(bk.totalMinor)}</span>
                       </div>
                     ))}
@@ -725,7 +802,7 @@ export function AuditLogsView({ state, language, orgId }: ReportsProps) {
   return <AuditLogPanel state={state} language={language} orgId={orgId} />;
 }
 
-export type SettingsSectionId = 'general' | 'hardware' | 'contracts' | 'users' | 'security' | 'licensing';
+export type SettingsSectionId = 'general' | 'appearance' | 'hardware' | 'contracts' | 'users' | 'security' | 'licensing';
 
 interface SettingsProps {
   state: ErpState;
@@ -740,6 +817,11 @@ interface SettingsProps {
   permissions: Set<PermissionId>;
   branding?: PharmacyBranding;
   initialSection?: SettingsSectionId;
+  fontScalePref: FontScalePreference;
+  adminDefaultFontScale: number;
+  onChangeFontScale: (scale: number) => void;
+  onSaveAdminDefaultFontScale: (scale: number) => void;
+  onResetFontScaleToDefault: () => void;
   onOpenBranding?: () => void;
   onUpdateFound?: (version: string | null) => void;
   onToggleLanguage: () => void;
@@ -764,6 +846,11 @@ export function SettingsView({
   permissions,
   branding,
   initialSection,
+  fontScalePref,
+  adminDefaultFontScale,
+  onChangeFontScale,
+  onSaveAdminDefaultFontScale,
+  onResetFontScaleToDefault,
   onOpenBranding,
   onUpdateFound,
   onToggleLanguage,
@@ -794,7 +881,6 @@ export function SettingsView({
   const [hardwareSettings, setHardwareSettings] = useState<HardwareSettings>(() => loadHardwareSettings());
   const [branchModeBusy, setBranchModeBusy] = useState(false);
   const [branchModeMsg, setBranchModeMsg] = useState<string | null>(null);
-  const [confirmReset, setConfirmReset] = useState(false);
   const [restoreFeedback, setRestoreFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [diagReport, setDiagReport] = useState<SystemIntegrityReport | null>(null);
   const [nativeMsg, setNativeMsg] = useState<string | null>(null);
@@ -880,6 +966,18 @@ export function SettingsView({
         </button>
         <button
           type="button"
+          onClick={() => setSection('appearance')}
+          className={`h-9 px-3.5 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+            section === 'appearance'
+              ? 'bg-[var(--surface)] text-[var(--accent)] shadow-xs'
+              : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+          }`}
+        >
+          <Type className="w-3.5 h-3.5" />
+          <span>{isAr ? 'المظهر ← حجم الخط' : 'Appearance → Font Size'}</span>
+        </button>
+        <button
+          type="button"
           onClick={() => setSection('hardware')}
           className={`h-9 px-3.5 rounded-md text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
             section === 'hardware'
@@ -945,6 +1043,20 @@ export function SettingsView({
           <span>{isAr ? 'ترخيص الجهاز' : 'Device License'}</span>
         </button>
       </div>
+
+      {/* APPEARANCE → FONT SIZE TAB */}
+      {section === 'appearance' && (
+        <FontSizeSettingsCard
+          language={language}
+          preference={fontScalePref}
+          adminDefaultScale={adminDefaultFontScale}
+          isSystemAdmin={isSystemAdmin}
+          canManageDefault={isSystemAdmin || permissions.has('settings.manage')}
+          onChangeScale={onChangeFontScale}
+          onSaveAsAdminDefault={onSaveAdminDefaultFontScale}
+          onResetToAdminDefault={onResetFontScaleToDefault}
+        />
+      )}
 
       {/* HARDWARE TAB (RECEIPT PRINTER & BARCODE SCANNER) */}
       {section === 'hardware' && (
@@ -1159,9 +1271,11 @@ export function SettingsView({
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <button type="button" onClick={onToggleOnline} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer">
-              {isOnline ? (isAr ? 'محاكاة انقطاع الإنترنت' : 'Simulate Offline') : isAr ? 'استعادة الاتصال' : 'Reconnect'}
-            </button>
+            {import.meta.env.DEV && (
+              <button type="button" onClick={onToggleOnline} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer">
+                {isOnline ? (isAr ? 'محاكاة انقطاع الإنترنت' : 'Simulate Offline') : isAr ? 'استعادة الاتصال' : 'Reconnect'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => onUpdateState(runOutboxSync(state, isOnline))}
@@ -1240,15 +1354,26 @@ export function SettingsView({
             <button type="button" onClick={onToggleTheme} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer">
               {theme === 'dark' ? (isAr ? 'الوضع الفاتح' : 'Light Mode') : isAr ? 'الوضع الداكن' : 'Dark Mode'}
             </button>
+            <button
+              type="button"
+              onClick={() => setSection('appearance')}
+              className="h-9 px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)] hover:border-[var(--accent)] text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+            >
+              <Type className="w-3.5 h-3.5 text-[var(--accent)]" />
+              <span>{isAr ? 'حجم الخط:' : 'Font Size:'}</span>
+              <span className="font-mono font-bold text-[var(--accent)] tabular-nums" dir="ltr">
+                {formatFontScalePercent(fontScalePref.scale)}
+              </span>
+            </button>
           </div>
           <div className="pt-2 text-xs text-[var(--text-muted)] leading-relaxed">
             {isNativeTauriRuntime()
               ? isAr
-                ? `الإصدار v${APP_VERSION} · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0004).`
-                : `v${APP_VERSION} · Runtime: Native Tauri v2 + SQLite WAL (Migration 0004).`
+                ? `الإصدار V${APP_VERSION} · إصدار إنتاجي رسمي مستقر (Production) · بيئة التشغيل: Windows Tauri v2 + SQLite WAL (الترحيل 0007).`
+                : `V${APP_VERSION} · Official Stable Release (Production) · Runtime: Native Tauri v2 + SQLite WAL (Migration 0007).`
               : isAr
-                ? `الإصدار v${APP_VERSION} · معاينة ويب على مخزن محلي تجريبي. ملفات Windows (src-tauri/ مع الترحيل 0004) وهيكلة الخادم السحابي (services/cloud-api/ مع Dockerfile وdocker-compose.yml) جاهزة للبناء والنشر خارج بيئة المعاينة.`
-                : `v${APP_VERSION} · Web Preview on local sandbox store. Native Windows files (src-tauri/ w/ migration 0004) and Cloud API scaffold (services/cloud-api/ w/ Dockerfile & docker-compose.yml) are packaged for external build/deployment.`}
+                ? `الإصدار V${APP_VERSION} · إصدار إنتاجي رسمي مستقر (Production) · تخزين محلي في المتصفح. ملفات Windows (src-tauri/ مع الترحيل 0007) جاهزة للبناء والتعبئة.`
+                : `V${APP_VERSION} · Official Stable Release (Production) · Local browser storage. Native Windows files (src-tauri/ w/ migration 0007) are ready for desktop packaging.`}
           </div>
         </section>
 
@@ -1271,10 +1396,6 @@ export function SettingsView({
             </label>
             <button type="button" onClick={onOpenDocs} className="h-9 px-3 rounded border border-[var(--border-hairline)] text-xs font-medium cursor-pointer">
               {isAr ? 'عرض وثائق المعمارية' : 'View Architecture Specs'}
-            </button>
-            <button type="button" onClick={() => setConfirmReset(true)} className="h-9 px-3 rounded border border-[#DC2626]/40 text-[#DC2626] text-xs font-medium flex items-center gap-1.5 cursor-pointer">
-              <RotateCcw className="w-3.5 h-3.5" />
-              {isAr ? 'إعادة ضبط البيانات التجريبية' : 'Reset Demo Data'}
             </button>
           </div>
           {restoreFeedback && (
@@ -1430,32 +1551,6 @@ export function SettingsView({
         </section>
       </div>
       </div>
-      )}
-
-      {confirmReset && (
-        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4" role="dialog" aria-modal="true">
-          <div className="surface-panel rounded-lg max-w-sm w-full p-5 space-y-4">
-            <h3 className="text-sm font-semibold">{isAr ? 'تأكيد إعادة ضبط البيانات التجريبية' : 'Confirm Reset'}</h3>
-            <p className="text-xs text-[var(--text-secondary)]">
-              {isAr ? 'سيتم استرجاع البيانات الأولية التجريبية ومسح الفواتير المضافة في هذا المتصفح.' : 'This restores initial sandbox seed data in your browser.'}
-            </p>
-            <div className="flex justify-end gap-2">
-              <button type="button" onClick={() => setConfirmReset(false)} className="h-8 px-3 rounded border border-[var(--border-hairline)] text-xs cursor-pointer">
-                {isAr ? 'إلغاء' : 'Cancel'}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onUpdateState(resetErpState());
-                  setConfirmReset(false);
-                }}
-                className="h-8 px-4 rounded bg-[#DC2626] text-white text-xs font-semibold cursor-pointer"
-              >
-                {isAr ? 'تأكيد الإعادة' : 'Reset'}
-              </button>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

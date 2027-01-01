@@ -7,6 +7,34 @@
     --font-arabic: "IBM Plex Sans Arabic", "Segoe UI", Tahoma, sans-serif;
     --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
 
+    /* Centralized Global Font Scale Token (0.80 to 1.50, default 1.0) */
+    --app-font-scale: 1;
+    --fs-micro: calc(0.625rem * var(--app-font-scale, 1));
+    --fs-label: calc(0.6875rem * var(--app-font-scale, 1));
+    --fs-xs: calc(0.75rem * var(--app-font-scale, 1));
+    --fs-sm: calc(0.875rem * var(--app-font-scale, 1));
+    --fs-base: calc(1rem * var(--app-font-scale, 1));
+    --fs-lg: calc(1.125rem * var(--app-font-scale, 1));
+    --fs-xl: calc(1.25rem * var(--app-font-scale, 1));
+    --fs-2xl: calc(1.5rem * var(--app-font-scale, 1));
+    --fs-3xl: calc(1.875rem * var(--app-font-scale, 1));
+
+    /* Bind Tailwind v4 typography tokens to --app-font-scale so hierarchy scales proportionally without resizing icons/logos */
+    --text-xs: var(--fs-xs);
+    --text-sm: var(--fs-sm);
+    --text-base: var(--fs-base);
+    --text-lg: var(--fs-lg);
+    --text-xl: var(--fs-xl);
+    --text-2xl: var(--fs-2xl);
+    --text-3xl: var(--fs-3xl);
+    --text-xs--line-height: calc(1.35 * var(--fs-xs));
+    --text-sm--line-height: calc(1.42 * var(--fs-sm));
+    --text-base--line-height: calc(1.5 * var(--fs-base));
+    --text-lg--line-height: calc(1.4 * var(--fs-lg));
+    --text-xl--line-height: calc(1.32 * var(--fs-xl));
+    --text-2xl--line-height: calc(1.25 * var(--fs-2xl));
+    --text-3xl--line-height: calc(1.2 * var(--fs-3xl));
+
     --canvas: #f2f4f7;
     --surface: #ffffff;
     --surface-subtle: #f8fafc;
@@ -99,6 +127,58 @@
   }
 }
 
+/* Scale arbitrary micro-pixel utility classes proportionally with --app-font-scale */
+.text-\[9px\] {
+  font-size: calc(9px * var(--app-font-scale, 1));
+}
+.text-\[9\.5px\] {
+  font-size: calc(9.5px * var(--app-font-scale, 1));
+}
+.text-\[10px\] {
+  font-size: calc(10px * var(--app-font-scale, 1));
+}
+.text-\[11px\] {
+  font-size: calc(11px * var(--app-font-scale, 1));
+}
+.text-\[12px\] {
+  font-size: calc(12px * var(--app-font-scale, 1));
+}
+.text-\[13px\] {
+  font-size: calc(13px * var(--app-font-scale, 1));
+}
+.text-\[15px\] {
+  font-size: calc(15px * var(--app-font-scale, 1));
+}
+
+/* Prevent clipping/overlapping inside fixed-height controls and tables at larger font scales */
+html[data-font-scale-large="true"] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+html[data-font-scale-large="true"] select {
+  height: auto;
+  min-height: calc(2.25rem * (0.6 + 0.4 * var(--app-font-scale, 1)));
+  padding-top: 0.375rem;
+  padding-bottom: 0.375rem;
+  line-height: 1.4;
+}
+
+html[data-font-scale-large="true"] button:not([aria-label="Minimize"]):not([aria-label="Maximize"]):not([aria-label="Close"]) {
+  height: auto;
+  min-height: calc(2rem * (0.65 + 0.35 * var(--app-font-scale, 1)));
+  padding-top: 0.32rem;
+  padding-bottom: 0.32rem;
+  line-height: 1.35;
+}
+
+html[data-font-scale-large="true"] td,
+html[data-font-scale-large="true"] th {
+  line-height: 1.45;
+  overflow-wrap: break-word;
+}
+
+html[data-font-scale-large="true"] [role="dialog"] > div {
+  max-height: 92vh;
+  overflow-y: auto;
+}
+
 .desktop-window-frame {
   background-color: var(--canvas);
   color: var(--text-primary);
@@ -141,6 +221,7 @@
   body,
   .dark,
   .desktop-window-frame {
+    --app-font-scale: 1 !important;
     background: #ffffff !important;
     color: #000000 !important;
     height: auto !important;

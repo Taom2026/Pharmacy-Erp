@@ -152,11 +152,16 @@ export type PermissionId =
   | 'banks.view'
   | 'banks.transact'
   | 'banks.settle'
+  | 'banks.edit'
+  | 'banks.deactivate'
+  | 'banks.delete'
   | 'employees.view'
   | 'employees.manage'
   | 'reports.view'
   | 'reports.export'
   | 'reports.view_financial'
+  | 'reports.audit_period'
+  | 'reports.view_employee_tx'
   | 'branches.manage'
   | 'settings.manage'
   | 'settings.users'
@@ -234,6 +239,10 @@ export interface Product {
   dosageForm?: string;
   /** Optional package size description (e.g. 20 Tablets / Box). */
   packageSize?: string;
+  /** Optional manufacturer name. */
+  manufacturer?: string;
+  /** Optional additional clinical/storage notes. */
+  notes?: string;
   salePriceMinor: number;
   costPriceMinor: number;
   reorderLevel: number;
@@ -353,6 +362,7 @@ export interface PurchaseInvoice {
   bankId?: string | null;
   cashboxId?: string | null;
   notes?: string;
+  createdBy?: string;
   idempotencyKey?: string;
 }
 
@@ -408,6 +418,10 @@ export interface SaleInvoice {
   lines: SaleInvoiceLine[];
   journalEntryId: string;
   contractSnapshot?: ContractInvoiceSnapshot;
+  /** Optional customer-facing invoice note entered in POS More Options. */
+  notes?: string;
+  /** Optional internal staff transaction note (not printed on customer receipt). */
+  internalNote?: string;
   createdBy: string;
   createdAt: string;
 }
@@ -638,15 +652,25 @@ export interface Cashbox {
   createdBy?: string;
 }
 
+export type BankPaymentAppType = 'bank' | 'bankak' | 'ocash' | 'custom';
+
 export interface BankAccount {
   id: string;
   orgId: string;
   bankName: string;
   accountNumber: string;
+  /** Optional registered account holder name. */
+  accountHolderName?: string;
+  /** Optional payment application type (Bankak, O-Cash, regular bank, or custom app). */
+  paymentAppType?: BankPaymentAppType;
+  /** Optional account description or usage note. */
+  description?: string;
   currency: 'SDG' | 'USD' | 'SAR';
   glAccountId: string;
   /** Defaults to true when omitted for backward compatibility with existing records. */
   isActive?: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
 }
 
 export interface AuditLogEntry {
@@ -746,6 +770,9 @@ export interface PaymentVoucher {
   type: 'customer_receipt' | 'supplier_payment' | 'cash_to_bank' | 'bank_to_cash' | 'expense';
   counterpartyName: string;
   paymentMethod: 'cash' | 'bank';
+  /** Nullable FK to BankAccount.id when paid via bank transfer / payment app. */
+  bankId?: string | null;
+  referenceNo?: string | null;
   amountMinor: number;
   description: string;
   journalEntryId: string;

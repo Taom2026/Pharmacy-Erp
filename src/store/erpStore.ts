@@ -9,6 +9,7 @@ import { ALL_PERMISSIONS } from './permissions';
 import {
   AuditLogEntry,
   BankAccount,
+  BankPaymentAppType,
   Branch,
   Cashbox,
   Customer,
@@ -62,7 +63,7 @@ import {
   createDefaultMedicalContractsForOrg,
   MEDICAL_RECEIVABLE_GL_CODE,
 } from './medicalContractsSeed';
-import { createInitialErpState, ERP_SCHEMA_VERSION } from './seedData';
+import { createCleanProductionErpState, ERP_SCHEMA_VERSION } from './seedData';
 
 const STORE_KEY = 'pharmacy_chain_erp_mvp_store_v1';
 const PRE_MIGRATION_BACKUP_KEY = 'pharmacy_chain_erp_backup_v1';
@@ -81,7 +82,7 @@ export function resolveDefaultLocationId(state: ErpState, orgId?: string): strin
     return configured;
   }
   const firstActive = state.branches.find((b) => (!orgId || b.orgId === orgId) && b.isActive);
-  return firstActive?.id ?? state.branches.find((b) => !orgId || b.orgId === orgId)?.id ?? state.branches[0]?.id ?? 'br-krt-01';
+  return firstActive?.id ?? state.branches.find((b) => !orgId || b.orgId === orgId)?.id ?? state.branches[0]?.id ?? 'br-main-01';
 }
 
 export function isMultiBranchEnabled(state: ErpState): boolean {
@@ -108,16 +109,21 @@ export function migrateErpStateToLatest(parsed: ErpState): ErpState {
     ? [...parsed.medicalContractRules]
     : [];
 
+  const isUpgradingFromLegacySchema = typeof parsed.schemaVersion === 'number' && parsed.schemaVersion < ERP_SCHEMA_VERSION;
   for (const org of parsed.organizations) {
     const has1120 = accounts.some((a) => a.orgId === org.id && a.code === MEDICAL_RECEIVABLE_GL_CODE);
     if (!has1120) {
       accounts.push(buildMedicalReceivableAccount(org.id));
     }
-    const orgHasInstitutions = medicalInstitutions.some((i) => i.orgId === org.id);
-    if (!orgHasInstitutions) {
-      const seeded = createDefaultMedicalContractsForOrg(org.id, 'migration-v3', nowIso);
-      medicalInstitutions.push(...seeded.institutions);
-      medicalContractRules.push(...seeded.rules);
+    // Only auto-provision legacy contract presets when upgrading an older v1/v2 database.
+    // Clean V1.0.0 production installs (schemaVersion 3) remain completely empty until configured.
+    if (isUpgradingFromLegacySchema) {
+      const orgHasInstitutions = medicalInstitutions.some((i) => i.orgId === org.id);
+      if (!orgHasInstitutions) {
+        const seeded = createDefaultMedicalContractsForOrg(org.id, 'migration-v3', nowIso);
+        medicalInstitutions.push(...seeded.institutions);
+        medicalContractRules.push(...seeded.rules);
+      }
     }
   }
 
@@ -155,7 +161,7 @@ export function migrateErpStateToLatest(parsed: ErpState): ErpState {
 export function loadErpState(): ErpState {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (!raw) return createInitialErpState();
+    if (!raw) return createCleanProductionErpState();
     const parsed = JSON.parse(raw) as ErpState;
     if (
       !parsed ||
@@ -172,7 +178,7 @@ export function loadErpState(): ErpState {
       !Array.isArray(parsed.cashboxes) ||
       !Array.isArray(parsed.auditLogs)
     ) {
-      return createInitialErpState();
+      return createCleanProductionErpState();
     }
     if (parsed.schemaVersion < ERP_SCHEMA_VERSION) {
       try {
@@ -189,7 +195,7 @@ export function loadErpState(): ErpState {
     }
     return migrateErpStateToLatest(parsed);
   } catch {
-    return createInitialErpState();
+    return createCleanProductionErpState();
   }
 }
 
@@ -326,6 +332,8 @@ export async function postSaleTransaction(
     prescriptionId?: string | null;
     invoiceType?: 'cash' | 'medical_contract';
     requestedDiscountMinor?: number;
+    notes?: string;
+    internalNote?: string;
     contract?: SaleContractCheckoutInput;
   }
 ): Promise<{ ok: true; state: ErpState; invoice: SaleInvoice } | { ok: false; error: string }> {
@@ -740,6 +748,8 @@ export async function postSaleTransaction(
     lines: invoiceLines,
     journalEntryId: jeId,
     contractSnapshot,
+    notes: input.notes?.trim() || undefined,
+    internalNote: input.internalNote?.trim() || undefined,
     createdBy: input.actor,
     createdAt,
   };
@@ -1405,7 +1415,7 @@ export function runOutboxSync(state: ErpState, isOnline: boolean): ErpState {
 }
 
 export function resetErpState(): ErpState {
-  const fresh = createInitialErpState();
+  const fresh = createCleanProductionErpState();
   saveErpState(fresh);
   return fresh;
 }
@@ -1957,6 +1967,15 @@ export async function updateProduct(
     costPriceMinor: number;
     reorderLevel: number;
     requiresRx: boolean;
+    tradeNameAr?: string;
+    tradeNameEn?: string;
+    genericName?: string;
+    manufacturer?: string;
+    dosageStrength?: string;
+    dosageForm?: string;
+    packageSize?: string;
+    notes?: string;
+    category?: string;
   }
 ): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
   const existing = state.products.find((p) => p.id === input.productId && p.orgId === input.orgId);
@@ -1976,6 +1995,15 @@ export async function updateProduct(
     costPriceMinor: input.costPriceMinor,
     reorderLevel: Math.max(0, input.reorderLevel),
     requiresRx: input.requiresRx,
+    tradeNameAr: input.tradeNameAr?.trim() ? input.tradeNameAr.trim() : existing.tradeNameAr,
+    tradeNameEn: input.tradeNameEn?.trim() ? input.tradeNameEn.trim() : existing.tradeNameEn,
+    genericName: input.genericName !== undefined ? input.genericName.trim() : existing.genericName,
+    manufacturer: input.manufacturer !== undefined ? input.manufacturer.trim() || undefined : existing.manufacturer,
+    dosageStrength: input.dosageStrength !== undefined ? input.dosageStrength.trim() || undefined : existing.dosageStrength,
+    dosageForm: input.dosageForm !== undefined ? input.dosageForm.trim() || undefined : existing.dosageForm,
+    packageSize: input.packageSize !== undefined ? input.packageSize.trim() || undefined : existing.packageSize,
+    notes: input.notes !== undefined ? input.notes.trim() || undefined : existing.notes,
+    category: input.category?.trim() ? input.category.trim() : existing.category,
     version: existing.version + 1,
   };
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
@@ -2442,6 +2470,8 @@ export async function collectCustomerPayment(
     customerId: string;
     amountMinor: number;
     method: 'cash' | 'bank';
+    bankId?: string | null;
+    referenceNo?: string | null;
     note?: string;
   }
 ): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
@@ -2479,6 +2509,8 @@ export async function collectCustomerPayment(
     type: 'customer_receipt',
     counterpartyName: customer.fullName,
     paymentMethod: input.method,
+    bankId: input.method === 'bank' ? (input.bankId ?? null) : null,
+    referenceNo: input.referenceNo?.trim() || null,
     amountMinor: input.amountMinor,
     description: input.note || `Credit collection (${input.method})`,
     journalEntryId: jeId,
@@ -2520,6 +2552,8 @@ export async function paySupplierBalance(
     supplierId: string;
     amountMinor: number;
     method: 'cash' | 'bank';
+    bankId?: string | null;
+    referenceNo?: string | null;
     note?: string;
   }
 ): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
@@ -2557,6 +2591,8 @@ export async function paySupplierBalance(
     type: 'supplier_payment',
     counterpartyName: supplier.name,
     paymentMethod: input.method,
+    bankId: input.method === 'bank' ? (input.bankId ?? null) : null,
+    referenceNo: input.referenceNo?.trim() || null,
     amountMinor: input.amountMinor,
     description: input.note || `Supplier AP settlement (${input.method})`,
     journalEntryId: jeId,
@@ -2597,6 +2633,8 @@ export async function postCashBankTransfer(
     actor: string;
     direction: 'cash_to_bank' | 'bank_to_cash';
     amountMinor: number;
+    bankId?: string | null;
+    referenceNo?: string | null;
     note?: string;
   }
 ): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
@@ -2632,6 +2670,8 @@ export async function postCashBankTransfer(
     type: input.direction,
     counterpartyName: label,
     paymentMethod: 'bank',
+    bankId: input.bankId ?? null,
+    referenceNo: input.referenceNo?.trim() || null,
     amountMinor: input.amountMinor,
     description: input.note || label,
     journalEntryId: jeId,
@@ -2733,6 +2773,26 @@ export async function postExpenseVoucher(
   };
 }
 
+export function countBankAccountReferences(
+  state: ErpState,
+  orgId: string,
+  bankId: string,
+): { total: number; sales: number; purchases: number; claims: number; vouchers: number } {
+  const sales = state.sales.filter(
+    (s) =>
+      s.orgId === orgId &&
+      (s.bankId === bankId || (s.payments ?? []).some((p) => p.bankId === bankId)),
+  ).length;
+  const purchases = state.purchases.filter((p) => p.orgId === orgId && p.bankId === bankId).length;
+  const claims = (state.medicalClaimPayments ?? []).filter(
+    (c) => c.orgId === orgId && c.bankId === bankId,
+  ).length;
+  const vouchers = (state.vouchers ?? []).filter(
+    (v) => v.orgId === orgId && v.bankId === bankId,
+  ).length;
+  return { total: sales + purchases + claims + vouchers, sales, purchases, claims, vouchers };
+}
+
 export async function addBankAccount(
   state: ErpState,
   input: {
@@ -2742,19 +2802,35 @@ export async function addBankAccount(
     bankName: string;
     accountNumber: string;
     currency: 'SDG' | 'USD' | 'SAR';
+    accountHolderName?: string;
+    paymentAppType?: BankPaymentAppType;
+    description?: string;
   }
-): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
+): Promise<{ ok: true; state: ErpState; bank: BankAccount } | { ok: false; error: string }> {
   if (!input.bankName.trim() || !input.accountNumber.trim()) {
-    return { ok: false, error: 'Bank name and account number are required' };
+    return { ok: false, error: 'اسم البنك/التطبيق ورقم الحساب مطلوبان' };
   }
+  const normalizedAcct = input.accountNumber.trim().toLowerCase();
+  const duplicate = state.banks.some(
+    (b) => b.orgId === input.orgId && b.accountNumber.trim().toLowerCase() === normalizedAcct,
+  );
+  if (duplicate) {
+    return { ok: false, error: 'رقم الحساب مسجل مسبقاً ضمن حسابات الصيدلية.' };
+  }
+  const now = new Date().toISOString();
   const acct: BankAccount = {
     id: makeId('bnk'),
     orgId: input.orgId,
     bankName: input.bankName.trim(),
     accountNumber: input.accountNumber.trim(),
+    accountHolderName: input.accountHolderName?.trim() || undefined,
+    paymentAppType: input.paymentAppType ?? 'bank',
+    description: input.description?.trim() || undefined,
     currency: input.currency,
     glAccountId: findAccountByCode(state, input.orgId, '1020'),
     isActive: true,
+    updatedAt: now,
+    updatedBy: input.actor,
   };
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
     orgId: input.orgId,
@@ -2763,14 +2839,92 @@ export async function addBankAccount(
     action: 'BANK_ACCOUNT_CREATED',
     resourceType: 'bank',
     resourceId: acct.accountNumber,
-    summary: `Added bank account ${acct.bankName} (${acct.currency})`,
+    summary: `Added ${acct.paymentAppType}: ${acct.bankName} (${acct.currency})${acct.accountHolderName ? ` — Holder: ${acct.accountHolderName}` : ''}`,
     eventType: 'bank.created',
   });
   return {
     ok: true,
+    bank: acct,
     state: {
       ...state,
       banks: [...state.banks, acct],
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function updateBankAccount(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    bankId: string;
+    bankName: string;
+    accountNumber: string;
+    accountHolderName?: string;
+    paymentAppType?: BankPaymentAppType;
+    description?: string;
+    currency: 'SDG' | 'USD' | 'SAR';
+    isActive: boolean;
+    callerPermissions?: PermissionId[];
+    isSystemAdmin?: boolean;
+  }
+): Promise<{ ok: true; state: ErpState; bank: BankAccount } | { ok: false; error: string }> {
+  if (
+    !input.isSystemAdmin &&
+    input.callerPermissions &&
+    !input.callerPermissions.includes('banks.edit')
+  ) {
+    return { ok: false, error: 'ليس لديك صلاحية تعديل بيانات الحسابات البنكية.' };
+  }
+  const existing = state.banks.find((b) => b.id === input.bankId && b.orgId === input.orgId);
+  if (!existing) return { ok: false, error: 'الحساب البنكي غير موجود.' };
+  if (!input.bankName.trim() || !input.accountNumber.trim()) {
+    return { ok: false, error: 'اسم البنك/التطبيق ورقم الحساب مطلوبان.' };
+  }
+  const normalizedAcct = input.accountNumber.trim().toLowerCase();
+  const duplicate = state.banks.some(
+    (b) =>
+      b.orgId === input.orgId &&
+      b.id !== existing.id &&
+      b.accountNumber.trim().toLowerCase() === normalizedAcct,
+  );
+  if (duplicate) {
+    return { ok: false, error: 'رقم الحساب مستخدم لحساب بنكي آخر.' };
+  }
+  const now = new Date().toISOString();
+  const updated: BankAccount = {
+    ...existing,
+    bankName: input.bankName.trim(),
+    accountNumber: input.accountNumber.trim(),
+    accountHolderName: input.accountHolderName?.trim() || undefined,
+    paymentAppType: input.paymentAppType ?? existing.paymentAppType ?? 'bank',
+    description: input.description?.trim() || undefined,
+    currency: input.currency,
+    isActive: input.isActive,
+    updatedAt: now,
+    updatedBy: input.actor,
+  };
+  const beforeSummary = `${existing.bankName} | ${existing.accountHolderName ?? '-'} | ${existing.accountNumber} | ${existing.paymentAppType ?? 'bank'} | ${existing.isActive === false ? 'inactive' : 'active'}`;
+  const afterSummary = `${updated.bankName} | ${updated.accountHolderName ?? '-'} | ${updated.accountNumber} | ${updated.paymentAppType ?? 'bank'} | ${updated.isActive === false ? 'inactive' : 'active'}`;
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'BANK_ACCOUNT_UPDATED',
+    resourceType: 'bank',
+    resourceId: updated.accountNumber,
+    summary: `Before: [${beforeSummary}] → After: [${afterSummary}]`,
+    eventType: 'bank.updated',
+  });
+  return {
+    ok: true,
+    bank: updated,
+    state: {
+      ...state,
+      banks: state.banks.map((b) => (b.id === updated.id ? updated : b)),
       auditLogs: [audit, ...state.auditLogs],
       outbox: [outboxEvent, ...state.outbox],
     },
@@ -2785,10 +2939,20 @@ export async function toggleBankAccountStatus(
     actor: string;
     bankId: string;
     isActive: boolean;
+    callerPermissions?: PermissionId[];
+    isSystemAdmin?: boolean;
   }
 ): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
+  if (
+    !input.isSystemAdmin &&
+    input.callerPermissions &&
+    !input.callerPermissions.includes('banks.deactivate')
+  ) {
+    return { ok: false, error: 'ليس لديك صلاحية تفعيل أو أرشفة الحسابات البنكية.' };
+  }
   const bank = state.banks.find((b) => b.id === input.bankId && b.orgId === input.orgId);
   if (!bank) return { ok: false, error: 'Bank account not found' };
+  const now = new Date().toISOString();
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
     orgId: input.orgId,
     branchId: input.branchId,
@@ -2796,7 +2960,7 @@ export async function toggleBankAccountStatus(
     action: input.isActive ? 'BANK_ACCOUNT_ACTIVATED' : 'BANK_ACCOUNT_DEACTIVATED',
     resourceType: 'bank',
     resourceId: bank.accountNumber,
-    summary: `${input.isActive ? 'Activated' : 'Deactivated'} bank account ${bank.bankName}`,
+    summary: `${input.isActive ? 'Activated' : 'Deactivated/Archived'} bank account ${bank.bankName}`,
     eventType: 'bank.status_updated',
   });
   return {
@@ -2804,11 +2968,111 @@ export async function toggleBankAccountStatus(
     state: {
       ...state,
       banks: state.banks.map((b) =>
-        b.id === bank.id ? { ...b, isActive: input.isActive } : b
+        b.id === bank.id ? { ...b, isActive: input.isActive, updatedAt: now, updatedBy: input.actor } : b
       ),
       auditLogs: [audit, ...state.auditLogs],
       outbox: [outboxEvent, ...state.outbox],
     },
+  };
+}
+
+export async function deleteOrDeactivateBankAccount(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    bankId: string;
+    mode: 'delete' | 'deactivate';
+    callerPermissions?: PermissionId[];
+    isSystemAdmin?: boolean;
+  }
+): Promise<
+  | { ok: true; state: ErpState; action: 'deleted' | 'deactivated' }
+  | { ok: false; error: string; hasReferences?: boolean; referenceCount?: number }
+> {
+  const bank = state.banks.find((b) => b.id === input.bankId && b.orgId === input.orgId);
+  if (!bank) return { ok: false, error: 'الحساب البنكي غير موجود.' };
+
+  if (input.mode === 'deactivate') {
+    const res = await toggleBankAccountStatus(state, {
+      orgId: input.orgId,
+      branchId: input.branchId,
+      actor: input.actor,
+      bankId: input.bankId,
+      isActive: false,
+      callerPermissions: input.callerPermissions,
+      isSystemAdmin: input.isSystemAdmin,
+    });
+    if (!res.ok) return res;
+    return { ok: true, state: res.state, action: 'deactivated' };
+  }
+
+  if (
+    !input.isSystemAdmin &&
+    input.callerPermissions &&
+    !input.callerPermissions.includes('banks.delete')
+  ) {
+    return { ok: false, error: 'ليس لديك صلاحية حذف الحسابات البنكية نهائياً.' };
+  }
+
+  const refs = countBankAccountReferences(state, input.orgId, bank.id);
+  if (refs.total > 0) {
+    return {
+      ok: false,
+      hasReferences: true,
+      referenceCount: refs.total,
+      error: `لا يمكن حذف هذا الحساب نهائياً لأنه مرتبط بـ ${refs.total} معاملة تاريخية (مبيعات: ${refs.sales}، مشتريات: ${refs.purchases}، مطالبات: ${refs.claims}، سندات: ${refs.vouchers}). يمكنك تعطيله/أرشفته بأمان مع الحفاظ على السجلات التاريخية.`,
+    };
+  }
+
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'BANK_ACCOUNT_DELETED',
+    resourceType: 'bank',
+    resourceId: bank.accountNumber,
+    summary: `Permanently deleted unlinked bank account ${bank.bankName} (${bank.accountNumber})`,
+    eventType: 'bank.deleted',
+  });
+  return {
+    ok: true,
+    action: 'deleted',
+    state: {
+      ...state,
+      banks: state.banks.filter((b) => b.id !== bank.id),
+      auditLogs: [audit, ...state.auditLogs],
+      outbox: [outboxEvent, ...state.outbox],
+    },
+  };
+}
+
+export async function recordAuditReportExport(
+  state: ErpState,
+  input: {
+    orgId: string;
+    branchId: string;
+    actor: string;
+    reportTitle: string;
+    format: 'csv' | 'pdf_print';
+    periodLabel: string;
+  }
+): Promise<ErpState> {
+  const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
+    orgId: input.orgId,
+    branchId: input.branchId,
+    actor: input.actor,
+    action: 'PERIOD_AUDIT_EXPORTED',
+    resourceType: 'report',
+    resourceId: input.format,
+    summary: `Exported ${input.reportTitle} (${input.periodLabel}) as ${input.format}`,
+    eventType: 'report.exported',
+  });
+  return {
+    ...state,
+    auditLogs: [audit, ...state.auditLogs],
+    outbox: [outboxEvent, ...state.outbox],
   };
 }
 
@@ -4640,6 +4904,7 @@ export async function postPurchaseBatchEntry(
       bankId: input.paymentMethod === 'bank' ? (input.bankId ?? null) : null,
       cashboxId: input.paymentMethod === 'cash' ? (input.cashboxId ?? null) : null,
       notes: input.notes?.trim() || undefined,
+      createdBy: input.actor,
       idempotencyKey: i === 0 ? input.idempotencyKey : undefined,
       journalEntryId: jeId,
       createdAt,
