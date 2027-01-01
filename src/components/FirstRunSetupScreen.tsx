@@ -57,8 +57,8 @@ export function FirstRunSetupScreen({
     if (provisionedRef.current) return;
     provisionedRef.current = true;
     void (async () => {
-      const orgId = initialOrg?.id ?? 'org-nile';
-      const branchId = initialBranchId || 'br-krt-01';
+      const orgId = initialOrg?.id ?? 'org-main';
+      const branchId = initialBranchId || 'br-main-01';
       const res = await provisionDefaultSystemAdmin({ orgId, branchId });
       if (!res.ok) {
         setInitError(isAr ? res.errorAr : res.errorEn);

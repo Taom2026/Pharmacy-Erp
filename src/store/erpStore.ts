@@ -158,6 +158,47 @@ export function migrateErpStateToLatest(parsed: ErpState): ErpState {
   };
 }
 
+const LEGACY_DEMO_ORG_IDS = new Set(['org-nile', 'org-redsea']);
+const LEGACY_DEMO_GENESIS_HASH = 'a4f89d2031bc7e5482d09c44fe1b3891';
+
+/**
+ * Conservatively identifies an UNMODIFIED pre-V1.0.0 demo snapshot left in localStorage.
+ * Returns false if ANY real organization, employee, product, customer, supplier, bank,
+ * journal, or operational transaction exists, guaranteeing live pharmacy records are never wiped.
+ */
+export function isUntouchedLegacyDemoState(parsed: ErpState): boolean {
+  if (!parsed || !Array.isArray(parsed.auditLogs) || !Array.isArray(parsed.organizations)) {
+    return false;
+  }
+  const hasGenesisDemoSeed = parsed.auditLogs.some(
+    (a) => a.id === 'aud-genesis' && a.action === 'SYSTEM_SEED' && a.entryHash === LEGACY_DEMO_GENESIS_HASH,
+  );
+  if (!hasGenesisDemoSeed) return false;
+
+  if (parsed.organizations.length === 0 || !parsed.organizations.every((o) => LEGACY_DEMO_ORG_IDS.has(o.id))) {
+    return false;
+  }
+  if ((parsed.sales?.length ?? 0) > 0) return false;
+  if ((parsed.purchases?.length ?? 0) > 0) return false;
+  if ((parsed.salesReturns?.length ?? 0) > 0) return false;
+  if ((parsed.purchaseReturns?.length ?? 0) > 0) return false;
+  if ((parsed.vouchers?.length ?? 0) > 0) return false;
+  if ((parsed.branchTransfers?.length ?? 0) > 0) return false;
+  if ((parsed.shiftHistory?.length ?? 0) > 0) return false;
+  if ((parsed.medicalClaims?.length ?? 0) > 0) return false;
+  if ((parsed.medicalClaimSubmissions?.length ?? 0) > 0) return false;
+  if ((parsed.medicalClaimPayments?.length ?? 0) > 0) return false;
+
+  if (!parsed.employees.every((e) => /^emp-[1-6]$/.test(e.id))) return false;
+  if (!parsed.products.every((p) => /^prd-(?:[1-6]|r1)$/.test(p.id))) return false;
+  if (!parsed.customers.every((c) => /^cus-[12]$/.test(c.id))) return false;
+  if (!parsed.suppliers.every((s) => /^sup-(?:[12]|r1)$/.test(s.id))) return false;
+  if (!parsed.banks.every((b) => /^bnk-[12]$/.test(b.id))) return false;
+  if (!parsed.journals.every((j) => j.id === 'je-open-1' || j.id === 'je-open-r1')) return false;
+
+  return true;
+}
+
 export function loadErpState(): ErpState {
   try {
     const raw = localStorage.getItem(STORE_KEY);
@@ -179,6 +220,16 @@ export function loadErpState(): ErpState {
       !Array.isArray(parsed.auditLogs)
     ) {
       return createCleanProductionErpState();
+    }
+    if (isUntouchedLegacyDemoState(parsed)) {
+      const clean = createCleanProductionErpState();
+      saveErpState(clean);
+      try {
+        localStorage.removeItem(PRE_MIGRATION_BACKUP_KEY);
+      } catch {
+        // Ignore storage errors
+      }
+      return clean;
     }
     if (parsed.schemaVersion < ERP_SCHEMA_VERSION) {
       try {

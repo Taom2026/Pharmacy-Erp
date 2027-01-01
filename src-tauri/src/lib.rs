@@ -23,6 +23,9 @@ pub fn run() {
                 .expect("Failed to resolve application data directory");
             let state = DatabaseState::open_and_migrate(&data_dir)
                 .expect("Failed to initialize local SQLite database");
+            if let Ok(conn) = state.conn.lock() {
+                let _ = auth::ensure_initial_admin_in_conn(&conn, None);
+            }
             app.manage(state);
             let license_dir = resolve_license_dir(&data_dir);
             let license_service = LicenseService::new(

@@ -5,10 +5,11 @@ import {
   loadAllSystemAdmins,
   saveAllSystemAdmins,
   SYSTEM_ADMINS_STORAGE_KEY,
+  verifyAdminCredentials,
 } from './adminAuthStore';
 import { SYSTEM_BRAND } from './brandingStore';
-import { loadErpState, migrateErpStateToLatest, saveErpState } from './erpStore';
-import { createCleanProductionErpState, ERP_SCHEMA_VERSION } from './seedData';
+import { isUntouchedLegacyDemoState, loadErpState, migrateErpStateToLatest, saveErpState } from './erpStore';
+import { createCleanProductionErpState, createInitialErpState, ERP_SCHEMA_VERSION } from './seedData';
 import { APP_VERSION } from './updaterStore';
 
 function createMemoryStorage(): Storage {
@@ -162,6 +163,73 @@ test('ensureInitialSystemAdmin creates initial admin once and never overwrites c
     assert.equal(afterUpdate.mustChangePassword, false);
     assert.equal(loadAllSystemAdmins().length, 1);
     assert.ok(globalThis.localStorage.getItem(SYSTEM_ADMINS_STORAGE_KEY));
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('default admin/123456 login succeeds after ensureInitialSystemAdmin and requires initial setup', async () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = createMemoryStorage();
+  try {
+    ensureInitialSystemAdmin({ orgId: 'org-main', branchId: 'br-main-01' });
+    const res = await verifyAdminCredentials('admin', '123456');
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.account.username, 'admin');
+      assert.equal(res.account.mustChangePassword, true);
+      assert.equal(res.account.initialSetupCompleted, false);
+    }
+    const bad = await verifyAdminCredentials('admin', 'wrong-password');
+    assert.equal(bad.ok, false);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('untouched legacy pre-V1.0.0 demo snapshot in localStorage is automatically replaced with clean empty state', () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = createMemoryStorage();
+  try {
+    const legacyDemo = createInitialErpState();
+    assert.equal(isUntouchedLegacyDemoState(legacyDemo), true);
+    saveErpState(legacyDemo);
+
+    const loaded = loadErpState();
+    assert.equal(loaded.organizations.length, 1);
+    assert.equal(loaded.organizations[0].id, 'org-main');
+    assert.equal(loaded.products.length, 0);
+    assert.equal(loaded.customers.length, 0);
+    assert.equal(loaded.suppliers.length, 0);
+    assert.equal(loaded.employees.length, 0);
+    assert.equal(loaded.banks.length, 0);
+    assert.equal(loaded.journals.length, 0);
+    assert.equal(loaded.auditLogs.length, 0);
+    assert.equal(loaded.medicalInstitutions?.length ?? 0, 0);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('legacy snapshot with even one real added record is preserved intact', () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = createMemoryStorage();
+  try {
+    const modifiedLegacy = createInitialErpState();
+    modifiedLegacy.customers.push({
+      id: 'cus-real-99',
+      orgId: 'org-nile',
+      fullName: 'Real Pharmacy Customer',
+      phone: '+249 91 999 9999',
+      insuranceProvider: 'None',
+      creditLimitMinor: 50000,
+      balanceMinor: 0,
+    });
+    assert.equal(isUntouchedLegacyDemoState(modifiedLegacy), false);
+    saveErpState(modifiedLegacy);
+
+    const loaded = loadErpState();
+    assert.equal(loaded.customers.some((c) => c.id === 'cus-real-99'), true);
   } finally {
     globalThis.localStorage = prevStorage;
   }

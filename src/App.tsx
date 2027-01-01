@@ -303,11 +303,11 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!isDesktopRuntime) return;
-    void refreshLicenseStatus();
     const initialOrgId = erpState.organizations[0]?.id ?? 'org-main';
     const initialBranchId = resolveDefaultLocationId(erpState, initialOrgId) || 'br-main-01';
     ensureInitialSystemAdmin({ orgId: initialOrgId, branchId: initialBranchId });
+    if (!isDesktopRuntime) return;
+    void refreshLicenseStatus();
     void nativeAuthEnsureInitialAdmin(initialOrgId);
   }, [isDesktopRuntime]);
 

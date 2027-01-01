@@ -274,34 +274,35 @@ fn fetch_primary_status(conn: &Connection) -> AdminAccountStatusDto {
 /// Idempotently creates the initial primary System Administrator (`admin`) using a precomputed
 /// salted PBKDF2-HMAC-SHA256 hash ONLY when the `system_admins` table is completely empty.
 /// Never overwrites or resets existing administrator accounts.
-#[tauri::command]
-pub fn auth_ensure_initial_admin(
-    default_org_id: Option<String>,
-    db: State<'_, DatabaseState>,
+pub fn ensure_initial_admin_in_conn(
+    conn: &Connection,
+    default_org_id: Option<&str>,
 ) -> Result<AdminAccountStatusDto, String> {
-    let conn = db.conn.lock().map_err(|_| "Database error".to_string())?;
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM system_admins", [], |r| r.get(0))
         .map_err(|_| "Unable to query administrator state".to_string())?;
     if count > 0 {
-        return Ok(fetch_primary_status(&conn));
+        return Ok(fetch_primary_status(conn));
     }
 
-    let org_id: Option<String> = default_org_id.filter(|o| !o.trim().is_empty()).and_then(|o| {
-        conn.query_row(
-            "SELECT id FROM organizations WHERE id = ?1",
-            params![o],
-            |r| r.get(0),
-        )
-        .ok()
-    }).or_else(|| {
-        conn.query_row(
-            "SELECT id FROM organizations ORDER BY created_at ASC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .ok()
-    });
+    let org_id: Option<String> = default_org_id
+        .filter(|o| !o.trim().is_empty())
+        .and_then(|o| {
+            conn.query_row(
+                "SELECT id FROM organizations WHERE id = ?1",
+                params![o],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .or_else(|| {
+            conn.query_row(
+                "SELECT id FROM organizations ORDER BY created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        });
 
     let now = Utc::now().to_rfc3339();
     conn.execute(
@@ -321,7 +322,16 @@ pub fn auth_ensure_initial_admin(
     )
     .map_err(|_| "Unable to initialize primary administrator account".to_string())?;
 
-    Ok(fetch_primary_status(&conn))
+    Ok(fetch_primary_status(conn))
+}
+
+#[tauri::command]
+pub fn auth_ensure_initial_admin(
+    default_org_id: Option<String>,
+    db: State<'_, DatabaseState>,
+) -> Result<AdminAccountStatusDto, String> {
+    let conn = db.conn.lock().map_err(|_| "Database error".to_string())?;
+    ensure_initial_admin_in_conn(&conn, default_org_id.as_deref())
 }
 
 #[tauri::command]

@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Eye, EyeOff } from 'lucide-react';
 import {
   isNativeTauriRuntime,
+  nativeAuthEnsureInitialAdmin,
   nativeAuthLogin,
 } from '../bridge/desktopBridge';
 import {
+  ensureInitialSystemAdmin,
   getLoginLockStatus,
   recordLoginFailure,
   resetLoginAttempts,
@@ -63,6 +65,16 @@ export function LoginScreen({
 
   const primaryOrg = state.organizations[0];
   const displayName = resolveBrandName(branding, primaryOrg, language);
+
+  useEffect(() => {
+    const defaultOrgId = primaryOrg?.id ?? 'org-main';
+    const defaultBranchId = resolveDefaultLocationId(state, defaultOrgId) || 'br-main-01';
+    if (isNativeTauriRuntime()) {
+      void nativeAuthEnsureInitialAdmin(defaultOrgId);
+    } else {
+      ensureInitialSystemAdmin({ orgId: defaultOrgId, branchId: defaultBranchId });
+    }
+  }, [primaryOrg?.id]);
 
   const handleFailure = (attemptedUsername: string, customError?: string) => {
     const rl = recordLoginFailure();
@@ -147,7 +159,15 @@ export function LoginScreen({
           });
           return;
         }
-        if (nativeRes.ok && nativeRes.data.locked) {
+        if (!nativeRes.ok) {
+          setError(
+            isAr
+              ? `تعذّر التحقق من حساب المستخدم في قاعدة البيانات المحلية: ${nativeRes.reason}`
+              : `Unable to verify account against local database: ${nativeRes.reason}`,
+          );
+          return;
+        }
+        if (nativeRes.data.locked) {
           const msg = isAr
             ? (nativeRes.data.errorAr || `تم قفل الدخول مؤقتاً. حاول بعد ${nativeRes.data.retryAfterSecs} ثانية.`)
             : (nativeRes.data.errorEn || `Login temporarily locked. Try again in ${nativeRes.data.retryAfterSecs}s.`);
