@@ -1,5 +1,5 @@
 # دليل إعداد واختبار طابعة الإيصالات وقارئ الباركود
-# TOM Pharmacy ERP — Windows Hardware Setup Guide (v1.0.0)
+# TOM Pharmacy ERP — Windows Hardware Setup Guide (v1.0.1)
 
 > **تنبيه مهم حول التوافق والاختبار:** تم تصميم وتنفيذ تكامل العتاد الحقيقي (Windows Print Spooler RAW ESC/POS + HTML5/WebView2 Arabic Bitmap Rasterizer + USB HID Keyboard Wedge). **لا يمكن التحقق الفعلي من الطابعة الفيزيائية Xprinter XP-851 أو قارئ الليزر داخل بيئة التطوير السحابية Linux.** يجب إجراء الاختبار الميداني على جهاز Windows 10/11 المتصل بالأجهزة الفعلية.
 

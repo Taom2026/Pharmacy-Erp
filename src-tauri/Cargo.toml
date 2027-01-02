@@ -1,6 +1,6 @@
 [package]
 name = "pharmacy-chain-erp"
-version = "1.0.0"
+version = "1.0.1"
 description = "Windows Desktop-first Pharmacy Chain ERP"
 edition = "2021"
 
