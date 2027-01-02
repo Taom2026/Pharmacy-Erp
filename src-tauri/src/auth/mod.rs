@@ -932,3 +932,183 @@ pub fn auth_update_admin_credentials(
         error_en: None,
     })
 }
+
+/// Permanently wipes all operational/business SQLite tables in strict FK leaf-to-parent order
+/// inside a single atomic transaction after verifying the caller is an active System Administrator
+/// and verifying the administrator's password via PBKDF2-HMAC-SHA256 with persistent rate limiting.
+///
+/// Strictly preserves: `system_admins`, `organizations`, `branches`, `accounts`, `cashboxes`,
+/// `roles`, `permission_definitions`, `schema_migrations`, `system_settings_flags`,
+/// `app_settings`, immutable `audit_logs`, and all device licensing files outside SQLite.
+#[tauri::command]
+pub fn auth_wipe_all_data(
+    db: State<'_, DatabaseState>,
+    admin_id: String,
+    caller_is_system_admin: bool,
+    admin_password: String,
+) -> Result<AdminAuthResultDto, String> {
+    if !caller_is_system_admin {
+        return Ok(AdminAuthResultDto {
+            ok: false,
+            locked: false,
+            retry_after_secs: 0,
+            account: None,
+            error_ar: Some("غير مصرح لك بحذف جميع البيانات. هذا الإجراء متاح لمدير النظام فقط.".to_string()),
+            error_en: Some("Unauthorized: only a System Administrator can wipe all data.".to_string()),
+        });
+    }
+
+    if admin_password.is_empty() {
+        return Ok(AdminAuthResultDto {
+            ok: false,
+            locked: false,
+            retry_after_secs: 0,
+            account: None,
+            error_ar: Some("يرجى إدخال كلمة مرور مدير النظام.".to_string()),
+            error_en: Some("Please enter the administrator password.".to_string()),
+        });
+    }
+
+    let mut conn = db.conn.lock().map_err(|_| "Database error".to_string())?;
+    let tx = conn.transaction().map_err(|_| "Database transaction error".to_string())?;
+
+    let mut rl = load_rate_limit(&tx);
+    let now_secs = Utc::now().timestamp();
+    if let Some(until) = rl.locked_until_epoch_secs {
+        if now_secs < until {
+            let wait = until - now_secs;
+            return Ok(AdminAuthResultDto {
+                ok: false,
+                locked: true,
+                retry_after_secs: wait,
+                account: None,
+                error_ar: Some(format!("تم قفل التحقق مؤقتاً. حاول بعد {wait} ثانية.")),
+                error_en: Some(format!("Verification temporarily locked. Try again in {wait}s.")),
+            });
+        }
+    }
+
+    let row = tx.query_row(
+        "SELECT id, username, password_hash, salt_hex, iterations, default_org_id
+         FROM system_admins WHERE id = ?1 AND is_active = 1",
+        params![admin_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, u32>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        },
+    );
+    let Ok((id, username, curr_hash, curr_salt, curr_iters, org_id)) = row else {
+        return Ok(AdminAuthResultDto {
+            ok: false,
+            locked: false,
+            retry_after_secs: 0,
+            account: None,
+            error_ar: Some("حساب مدير النظام غير موجود أو غير نشط.".to_string()),
+            error_en: Some("Administrator account not found or inactive.".to_string()),
+        });
+    };
+
+    if !verify_pbkdf2_hex(&admin_password, &curr_salt, &curr_hash, curr_iters) {
+        rl.failed_attempts = rl.failed_attempts.saturating_add(1);
+        if rl.failed_attempts >= MAX_FAILED_LOGINS {
+            let step = (rl.failed_attempts - MAX_FAILED_LOGINS).min(5);
+            let wait = (BASE_LOCK_SECS * (1i64 << step)).min(MAX_LOCK_SECS);
+            rl.locked_until_epoch_secs = Some(now_secs + wait);
+        }
+        save_rate_limit(&tx, &rl);
+        let _ = tx.commit();
+        return Ok(AdminAuthResultDto {
+            ok: false,
+            locked: rl.locked_until_epoch_secs.map(|u| now_secs < u).unwrap_or(false),
+            retry_after_secs: rl
+                .locked_until_epoch_secs
+                .map(|u| (u - now_secs).max(0))
+                .unwrap_or(0),
+            account: None,
+            error_ar: Some("كلمة مرور مدير النظام غير صحيحة.".to_string()),
+            error_en: Some("Administrator password is incorrect.".to_string()),
+        });
+    }
+
+    rl.failed_attempts = 0;
+    rl.locked_until_epoch_secs = None;
+    save_rate_limit(&tx, &rl);
+
+    // Leaf-to-parent order respecting all FOREIGN KEY constraints.
+    // `audit_logs` is intentionally preserved because trg_audit_no_delete enforces immutability.
+    const TABLES_TO_WIPE: &[&str] = &[
+        "invoice_payments",
+        "medical_claim_payments",
+        "medical_claims",
+        "medical_claim_submissions",
+        "contract_invoice_snapshots",
+        "medical_contract_rules",
+        "medical_institutions",
+        "sales_returns",
+        "purchase_returns",
+        "sales_lines",
+        "sales_invoices",
+        "branch_transfers",
+        "cash_shifts",
+        "journal_lines",
+        "journal_entries",
+        "stock_movements",
+        "inventory_batches",
+        "product_units",
+        "products",
+        "categories",
+        "units",
+        "warehouses",
+        "suppliers",
+        "customers",
+        "bank_accounts",
+        "exchange_rates",
+        "sync_conflicts",
+        "sync_outbox",
+        "user_permissions",
+        "user_profiles_ext",
+        "users",
+        "devices",
+    ];
+
+    for table in TABLES_TO_WIPE {
+        tx.execute(&format!("DELETE FROM {table}"), [])
+            .map_err(|_| format!("Failed clearing table {table}"))?;
+    }
+
+    let fallback_org = org_id.unwrap_or_else(|| {
+        tx.query_row(
+            "SELECT id FROM organizations ORDER BY created_at ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "org-main".to_string())
+    });
+    append_auth_audit(
+        &tx,
+        &fallback_org,
+        &username,
+        "ALL_DATA_WIPED",
+        &id,
+        &format!("Administrator \"{username}\" permanently wiped all operational data"),
+    );
+
+    tx.commit()
+        .map_err(|_| "Failed committing full data wipe".to_string())?;
+
+    Ok(AdminAuthResultDto {
+        ok: true,
+        locked: false,
+        retry_after_secs: 0,
+        account: Some(fetch_admin_status(&conn, &id)),
+        error_ar: None,
+        error_en: None,
+    })
+}
+

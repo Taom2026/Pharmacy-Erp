@@ -9,9 +9,17 @@ import {
   saveAllSystemAdmins,
   SYSTEM_ADMINS_STORAGE_KEY,
   verifyAdminCredentials,
+  verifyAdminPasswordForSensitiveAction,
 } from './adminAuthStore';
+import { getAuditActionMeta } from './auditLogHelper';
 import { SYSTEM_BRAND } from './brandingStore';
-import { isUntouchedLegacyDemoState, loadErpState, migrateErpStateToLatest, saveErpState } from './erpStore';
+import {
+  isUntouchedLegacyDemoState,
+  loadErpState,
+  migrateErpStateToLatest,
+  saveErpState,
+  wipeAllOperationalDataClean,
+} from './erpStore';
 import { createCleanProductionErpState, createInitialErpState, ERP_SCHEMA_VERSION } from './seedData';
 import { APP_VERSION } from './updaterStore';
 
@@ -246,3 +254,114 @@ test('legacy snapshot with even one real added record is preserved intact', () =
     globalThis.localStorage = prevStorage;
   }
 });
+
+test('verifyAdminPasswordForSensitiveAction enforces password check and rate-limit lockout', async () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = createMemoryStorage();
+  try {
+    const admin = ensureInitialSystemAdmin({ orgId: 'org-main', branchId: 'br-main-01' });
+    const baseNow = 1_800_000_000_000;
+
+    // Empty password rejected
+    const empty = await verifyAdminPasswordForSensitiveAction({
+      adminId: admin.id,
+      password: '',
+      nowMs: baseNow,
+    });
+    assert.equal(empty.ok, false);
+
+    // Unknown admin rejected
+    const unknown = await verifyAdminPasswordForSensitiveAction({
+      adminId: 'non-existent-admin',
+      password: '123456',
+      nowMs: baseNow,
+    });
+    assert.equal(unknown.ok, false);
+
+    // 5 consecutive wrong passwords trigger lockout
+    for (let i = 0; i < 4; i++) {
+      const fail = await verifyAdminPasswordForSensitiveAction({
+        adminId: admin.id,
+        password: 'wrong-password',
+        nowMs: baseNow + i * 100,
+      });
+      assert.equal(fail.ok, false);
+      if (!fail.ok) assert.equal(fail.locked, false);
+    }
+    const fifth = await verifyAdminPasswordForSensitiveAction({
+      adminId: admin.id,
+      password: 'wrong-password',
+      nowMs: baseNow + 500,
+    });
+    assert.equal(fifth.ok, false);
+    if (!fifth.ok) {
+      assert.equal(fifth.locked, true);
+      assert.ok(fifth.retryAfterSecs > 0);
+    }
+
+    // Even correct password is blocked during active lockout
+    const duringLock = await verifyAdminPasswordForSensitiveAction({
+      adminId: admin.id,
+      password: '123456',
+      nowMs: baseNow + 1000,
+    });
+    assert.equal(duringLock.ok, false);
+    if (!duringLock.ok) assert.equal(duringLock.locked, true);
+
+    // After lockout expires, correct password succeeds and clears attempts
+    const afterLock = await verifyAdminPasswordForSensitiveAction({
+      adminId: admin.id,
+      password: '123456',
+      nowMs: baseNow + 60 * 1000,
+    });
+    assert.equal(afterLock.ok, true);
+    if (afterLock.ok) assert.equal(afterLock.account.id, admin.id);
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+
+test('wipeAllOperationalDataClean removes business records and pre-migration backup while preserving system_admins', async () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = createMemoryStorage();
+  try {
+    const admin = ensureInitialSystemAdmin({ orgId: 'org-main', branchId: 'br-main-01' });
+    const populated = createInitialErpState();
+    saveErpState(populated);
+    globalThis.localStorage.setItem('pharmacy_chain_erp_backup_v1', JSON.stringify(populated));
+
+    const wiped = await wipeAllOperationalDataClean(admin.username);
+    assert.equal(wiped.products.length, 0);
+    assert.equal(wiped.batches.length, 0);
+    assert.equal(wiped.customers.length, 0);
+    assert.equal(wiped.suppliers.length, 0);
+    assert.equal(wiped.employees.length, 0);
+    assert.equal(wiped.banks.length, 0);
+    assert.equal(wiped.sales.length, 0);
+    assert.equal(wiped.purchases.length, 0);
+    assert.equal(wiped.journals.length, 0);
+    assert.equal(wiped.medicalInstitutions?.length ?? 0, 0);
+    assert.equal(wiped.auditLogs.length, 1);
+    assert.equal(wiped.auditLogs[0]?.action, 'ALL_DATA_WIPED');
+    assert.equal(globalThis.localStorage.getItem('pharmacy_chain_erp_backup_v1'), null);
+
+    // System admin account must remain intact
+    const adminsAfter = loadAllSystemAdmins();
+    assert.equal(adminsAfter.length, 1);
+    assert.equal(adminsAfter[0]?.id, admin.id);
+
+    // Reloaded state stays clean (does not restore demo data)
+    const reloaded = loadErpState();
+    assert.equal(reloaded.products.length, 0);
+    assert.equal(reloaded.auditLogs.length, 1);
+    assert.equal(reloaded.auditLogs[0]?.action, 'ALL_DATA_WIPED');
+
+    // Audit label exists in both Arabic and English
+    const meta = getAuditActionMeta('ALL_DATA_WIPED');
+    assert.equal(meta.labelAr, 'حذف جميع البيانات التشغيلية');
+    assert.equal(meta.labelEn, 'All Operational Data Wiped');
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
+

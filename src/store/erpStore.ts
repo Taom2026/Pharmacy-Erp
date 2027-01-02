@@ -1471,6 +1471,34 @@ export function resetErpState(): ErpState {
   return fresh;
 }
 
+/**
+ * Permanently wipes all operational/business data and pre-migration backup snapshots,
+ * returning a completely clean production state while recording a single fresh audit entry.
+ * Caller MUST verify the System Administrator's password beforehand.
+ */
+export async function wipeAllOperationalDataClean(actor: string): Promise<ErpState> {
+  const fresh = createCleanProductionErpState();
+  const orgId = fresh.organizations[0]?.id ?? 'org-main';
+  const branchId = fresh.branches[0]?.id ?? 'br-main-01';
+  const cleanActor = actor.trim() || 'system_admin';
+  const audit = await appendSecurityAuditEvent(fresh, {
+    orgId,
+    branchId,
+    actor: cleanActor,
+    action: 'ALL_DATA_WIPED',
+    resourceType: 'database',
+    resourceId: 'full_wipe',
+    summary: `System administrator "${cleanActor}" permanently deleted all operational data`,
+  });
+  saveErpState(audit);
+  try {
+    localStorage.removeItem(PRE_MIGRATION_BACKUP_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+  return audit;
+}
+
 export async function postSalesReturn(
   state: ErpState,
   input: { orgId: string; branchId: string; actor: string; invoiceId: string; reason: string }

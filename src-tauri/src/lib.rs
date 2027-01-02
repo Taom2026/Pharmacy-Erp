@@ -70,6 +70,7 @@ pub fn run() {
             auth::auth_login,
             auth::auth_complete_initial_setup,
             auth::auth_update_admin_credentials,
+            auth::auth_wipe_all_data,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running Pharmacy Chain ERP desktop shell");

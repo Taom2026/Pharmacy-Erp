@@ -499,6 +499,73 @@ export async function verifyAdminCredentials(
 }
 
 /**
+ * Verifies an active System Administrator's password for sensitive destructive actions
+ * (such as wiping all operational data) with persistent brute-force rate limiting.
+ */
+export async function verifyAdminPasswordForSensitiveAction(input: {
+  adminId: string;
+  password: string;
+  nowMs?: number;
+}): Promise<
+  | { ok: true; account: StoredAdminAccount }
+  | { ok: false; locked: boolean; retryAfterSecs: number; errorAr: string; errorEn: string }
+> {
+  const nowMs = input.nowMs ?? Date.now();
+  const lock = getLoginLockStatus(nowMs);
+  if (lock.locked) {
+    return {
+      ok: false,
+      locked: true,
+      retryAfterSecs: lock.retryAfterSecs,
+      errorAr: `تم قفل التحقق مؤقتاً. حاول بعد ${lock.retryAfterSecs} ثانية.`,
+      errorEn: `Verification temporarily locked. Try again in ${lock.retryAfterSecs}s.`,
+    };
+  }
+  if (!input.password) {
+    return {
+      ok: false,
+      locked: false,
+      retryAfterSecs: 0,
+      errorAr: 'يرجى إدخال كلمة مرور مدير النظام.',
+      errorEn: 'Please enter the administrator password.',
+    };
+  }
+  const admins = loadAllSystemAdmins();
+  const target = admins.find((a) => a.id === input.adminId && a.isActive);
+  if (!target) {
+    return {
+      ok: false,
+      locked: false,
+      retryAfterSecs: 0,
+      errorAr: 'حساب مدير النظام غير موجود أو غير نشط.',
+      errorEn: 'Administrator account not found or inactive.',
+    };
+  }
+  const valid = await verifyPasswordPbkdf2(
+    input.password,
+    target.saltHex,
+    target.passwordHashHex,
+    target.iterations,
+  );
+  if (!valid) {
+    const rl = recordLoginFailure(nowMs);
+    return {
+      ok: false,
+      locked: rl.locked,
+      retryAfterSecs: rl.retryAfterSecs,
+      errorAr: rl.locked
+        ? `تم تجاوز الحد المسموح للمحاولات الخاطئة. يرجى الانتظار ${rl.retryAfterSecs} ثانية.`
+        : 'كلمة مرور مدير النظام غير صحيحة.',
+      errorEn: rl.locked
+        ? `Too many failed attempts. Please wait ${rl.retryAfterSecs} seconds.`
+        : 'Administrator password is incorrect.',
+    };
+  }
+  resetLoginAttempts();
+  return { ok: true, account: target };
+}
+
+/**
  * Atomically validates and saves the mandatory initial administrator account setup.
  * Requires changing BOTH the default username and password, verifying the current password,
  * and checking uniqueness across both administrators and employees.

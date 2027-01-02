@@ -223,6 +223,18 @@ export async function nativeAuthUpdateAdminCredentials(input: {
   });
 }
 
+export async function nativeAuthWipeAllData(input: {
+  adminId: string;
+  callerIsSystemAdmin: boolean;
+  adminPassword: string;
+}) {
+  return invokeDesktop<NativeAdminAuthResultDto>('auth_wipe_all_data', {
+    adminId: input.adminId,
+    callerIsSystemAdmin: input.callerIsSystemAdmin,
+    adminPassword: input.adminPassword,
+  });
+}
+
 // Fast deterministic SHA-256-like fallback digest when crypto.subtle is unavailable;
 // uses real Web Crypto SHA-256 whenever running in a secure context.
 export async function computeAuditHash(input: string): Promise<string> {

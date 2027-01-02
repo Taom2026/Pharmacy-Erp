@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Activity, Barcode, Download, FileCheck2, GitBranch, HardDrive, KeyRound, Keyboard, Lock, Palette, Printer, RefreshCw, ShieldCheck, Type, Upload, Users } from 'lucide-react';
+import { Activity, AlertTriangle, Barcode, Download, Eye, EyeOff, FileCheck2, GitBranch, HardDrive, KeyRound, Keyboard, Lock, Palette, Printer, RefreshCw, ShieldCheck, Trash2, Type, Upload, Users, X } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
 import { AuditLogPanel } from './AuditLogPanel';
 import { BarcodeScannerSettings } from './BarcodeScannerSettings';
@@ -10,7 +10,7 @@ import { MedicalContractsSettingsPanel } from './MedicalContractsSettingsPanel';
 import { PrinterSettings } from './PrinterSettings';
 import { PrintDocumentFooter, PrintDocumentHeader } from './PrintDocumentFrame';
 import { UserManagementPanel } from './UserManagementPanel';
-import { StoredAdminAccount } from '../../store/adminAuthStore';
+import { StoredAdminAccount, verifyAdminPasswordForSensitiveAction } from '../../store/adminAuthStore';
 import { DEFAULT_BRANDING, PharmacyBranding, resolveBrandName, SYSTEM_BRAND } from '../../store/brandingStore';
 import { FontScalePreference, formatFontScalePercent } from '../../store/fontScaleStore';
 import { loadHardwareSettings } from '../../store/hardwareStore';
@@ -20,6 +20,7 @@ import {
   formatMoneyMinor,
   generateCsvDownload,
   isNativeTauriRuntime,
+  nativeAuthWipeAllData,
   nativeDbBackupSnapshot,
   nativeDbHealthCheck,
   nativeListPrinters,
@@ -32,6 +33,7 @@ import {
   runSystemIntegrityAudit,
   setMultiBranchMode,
   SystemIntegrityReport,
+  wipeAllOperationalDataClean,
 } from '../../store/erpStore';
 import { PeriodAuditReportsPanel } from './PeriodAuditReportsPanel';
 import { formatBankAppLabel, maskAccountNumber } from '../../store/auditReportsHelper';
@@ -885,8 +887,125 @@ export function SettingsView({
   const [diagReport, setDiagReport] = useState<SystemIntegrityReport | null>(null);
   const [nativeMsg, setNativeMsg] = useState<string | null>(null);
   const [printers, setPrinters] = useState<string[] | null>(null);
+  const [showWipeModal, setShowWipeModal] = useState(false);
+  const [wipePassword, setWipePassword] = useState('');
+  const [showWipePassword, setShowWipePassword] = useState(false);
+  const [wipeConfirmChecked, setWipeConfirmChecked] = useState(false);
+  const [wipeBusy, setWipeBusy] = useState(false);
+  const [wipeError, setWipeError] = useState<string | null>(null);
+  const [wipeSuccess, setWipeSuccess] = useState<string | null>(null);
   const outbox = state.outbox.filter((e) => e.orgId === orgId);
   const pendingCount = outbox.filter((e) => e.status === 'pending' || e.status === 'retry_wait').length;
+
+  useEffect(() => {
+    if (!showWipeModal) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && !wipeBusy) {
+        setShowWipeModal(false);
+        setWipePassword('');
+        setShowWipePassword(false);
+        setWipeConfirmChecked(false);
+        setWipeError(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showWipeModal, wipeBusy]);
+
+  const openWipeModal = () => {
+    if (!isSystemAdmin) return;
+    setWipePassword('');
+    setShowWipePassword(false);
+    setWipeConfirmChecked(false);
+    setWipeError(null);
+    setShowWipeModal(true);
+  };
+
+  const closeWipeModal = () => {
+    if (wipeBusy) return;
+    setShowWipeModal(false);
+    setWipePassword('');
+    setShowWipePassword(false);
+    setWipeConfirmChecked(false);
+    setWipeError(null);
+  };
+
+  const handleConfirmWipeAllData = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSystemAdmin || wipeBusy) return;
+    if (!wipePassword) {
+      setWipeError(isAr ? 'يرجى إدخال كلمة مرور مدير النظام.' : 'Please enter the administrator password.');
+      return;
+    }
+    if (!wipeConfirmChecked) {
+      setWipeError(
+        isAr
+          ? 'يرجى تأكيد فهمك بأن هذا الإجراء سيحذف جميع البيانات نهائياً.'
+          : 'Please confirm that you understand this action permanently deletes all data.',
+      );
+      return;
+    }
+
+    setWipeBusy(true);
+    setWipeError(null);
+    setWipeSuccess(null);
+    try {
+      if (isNativeTauriRuntime()) {
+        const res = await nativeAuthWipeAllData({
+          adminId: currentUserId,
+          callerIsSystemAdmin: isSystemAdmin,
+          adminPassword: wipePassword,
+        });
+        if (!res.ok) {
+          setWipeError(
+            isAr
+              ? `تعذر تنفيذ الحذف في قاعدة البيانات: ${res.reason}`
+              : `Database wipe failed: ${res.reason}`,
+          );
+          return;
+        }
+        if (!res.data.ok) {
+          setWipeError(
+            isAr
+              ? (res.data.errorAr || 'فشل التحقق من كلمة مرور مدير النظام.')
+              : (res.data.errorEn || 'Administrator password verification failed.'),
+          );
+          return;
+        }
+      } else {
+        const check = await verifyAdminPasswordForSensitiveAction({
+          adminId: currentUserId,
+          password: wipePassword,
+        });
+        if (!check.ok) {
+          setWipeError(isAr ? check.errorAr : check.errorEn);
+          return;
+        }
+      }
+
+      const cleanState = await wipeAllOperationalDataClean(actor);
+      onUpdateState(cleanState);
+      setShowWipeModal(false);
+      setWipePassword('');
+      setShowWipePassword(false);
+      setWipeConfirmChecked(false);
+      setRestoreFeedback(null);
+      setDiagReport(null);
+      setWipeSuccess(
+        isAr
+          ? 'تم حذف جميع البيانات التشغيلية بنجاح. تم الاحتفاظ بحساب مدير النظام والإعدادات والترخيص.'
+          : 'All operational data has been permanently deleted. Administrator account, settings, and license remain intact.',
+      );
+    } catch {
+      setWipeError(
+        isAr
+          ? 'حدث خطأ غير متوقع أثناء حذف البيانات. لم تكتمل العملية.'
+          : 'An unexpected error occurred while deleting data. Operation was not completed.',
+      );
+    } finally {
+      setWipeBusy(false);
+    }
+  };
 
   const handleToggleBranchMode = async (enabled: boolean) => {
     if (!canToggleModules || branchModeBusy) return;
@@ -1550,7 +1669,193 @@ export function SettingsView({
           </div>
         </section>
       </div>
+
+      {/* Danger Zone: Full Data Wipe (System Administrator Only) */}
+      {isSystemAdmin && (
+        <section className="rounded-lg border border-[#DC2626]/35 bg-[#DC2626]/[0.04] dark:bg-[#EF4444]/[0.07] p-5 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="space-y-1 max-w-2xl">
+              <h3 className="text-sm font-bold text-[#B91C1C] dark:text-[#FCA5A5] flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{isAr ? 'منطقة الخطر — حذف جميع البيانات والتفاصيل' : 'Danger Zone — Delete All Data'}</span>
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                {isAr
+                  ? 'يحذف هذا الإجراء نهائياً جميع الأدوية والمخزون والفواتير والمبيعات والمشتريات والعملاء والموردين والموظفين والحسابات البنكية والتعاقدات والقيود المالية. يبقى حساب مدير النظام والإعدادات والترخيص ودليل الحسابات الأساسي محفوظة. يتطلب إدخال كلمة مرور مدير النظام.'
+                  : 'Permanently deletes all medicines, inventory batches, invoices, sales, purchases, customers, suppliers, employees, bank accounts, medical contracts, and journal entries. Your System Administrator account, settings, license, and chart of accounts remain intact. Requires administrator password verification.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={openWipeModal}
+              className="h-9 px-4 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{isAr ? 'حذف جميع البيانات' : 'Delete All Data'}</span>
+            </button>
+          </div>
+          {wipeSuccess && (
+            <div className="rounded-md border border-[#16A34A]/30 bg-[#16A34A]/10 px-3 py-2 text-xs font-medium text-[#15803D] dark:text-[#4ADE80]">
+              {wipeSuccess}
+            </div>
+          )}
+        </section>
+      )}
       </div>
+      )}
+
+      {/* Password-Protected Full Data Wipe Modal */}
+      {showWipeModal && isSystemAdmin && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="wipe-all-data-title"
+          onClick={(ev) => {
+            if (ev.target === ev.currentTarget) closeWipeModal();
+          }}
+        >
+          <form
+            onSubmit={handleConfirmWipeAllData}
+            className="w-full max-w-lg rounded-xl border border-[#DC2626]/40 bg-[var(--surface)] shadow-2xl overflow-hidden"
+          >
+            <div className="flex items-start justify-between gap-3 px-5 py-4 border-b border-[var(--border-hairline)] bg-[#DC2626]/[0.06]">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-[#DC2626]/15 text-[#DC2626] dark:text-[#FCA5A5] flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 id="wipe-all-data-title" className="text-sm font-bold text-[#B91C1C] dark:text-[#FCA5A5]">
+                    {isAr ? 'تأكيد حذف جميع البيانات والتفاصيل' : 'Confirm Permanent Data Wipe'}
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    {isAr ? 'لا يمكن التراجع عن هذا الإجراء بعد التنفيذ' : 'This action cannot be undone once executed'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={wipeBusy}
+                onClick={closeWipeModal}
+                aria-label={isAr ? 'إغلاق' : 'Close'}
+                className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-subtle)] cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-subtle)] p-3 space-y-1.5 text-[var(--text-secondary)] leading-relaxed">
+                <div className="font-semibold text-[var(--text-primary)]">
+                  {isAr ? 'سيتم حذف البيانات التالية نهائياً:' : 'The following will be permanently deleted:'}
+                </div>
+                <p>
+                  {isAr
+                    ? 'الأدوية، التشغيلات، حركات المخزون، فواتير المبيعات والمشتريات والمرتجعات، العملاء، الموردون، الموظفون، الحسابات البنكية، التعاقدات والمطالبات الطبية، والقيود المالية.'
+                    : 'Medicines, inventory batches, stock movements, sales/purchase invoices & returns, customers, suppliers, employees, bank accounts, medical contracts & claims, and journal entries.'}
+                </p>
+                <div className="pt-1 font-medium text-[#15803D] dark:text-[#4ADE80]">
+                  {isAr
+                    ? 'سيبقى محفوظاً: حساب مدير النظام، إعدادات التطبيق، حجم الخط، دليل الحسابات الأساسي، وترخيص الجهاز.'
+                    : 'Preserved: System Admin account, settings, font size, base chart of accounts, and device license.'}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] px-3 py-2.5">
+                <span className="text-[var(--text-secondary)]">
+                  {isAr ? 'ننصح بتحميل نسخة احتياطية قبل الحذف' : 'Recommended: save a backup before wiping'}
+                </span>
+                <button
+                  type="button"
+                  disabled={wipeBusy}
+                  onClick={handleBackup}
+                  className="h-8 px-3 rounded-md border border-[var(--border-hairline)] hover:border-[var(--accent)] text-xs font-medium flex items-center gap-1.5 cursor-pointer shrink-0 disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'نسخة احتياطية JSON' : 'JSON Backup'}</span>
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="wipe-admin-password" className="block font-semibold text-[var(--text-primary)]">
+                  {isAr ? 'كلمة مرور مدير النظام' : 'Administrator Password'}
+                </label>
+                <div className="relative">
+                  <input
+                    id="wipe-admin-password"
+                    type={showWipePassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    autoFocus
+                    value={wipePassword}
+                    disabled={wipeBusy}
+                    onChange={(ev) => {
+                      setWipePassword(ev.target.value);
+                      if (wipeError) setWipeError(null);
+                    }}
+                    placeholder={isAr ? 'أدخل كلمة مرور مدير النظام الحالية' : 'Enter current administrator password'}
+                    className="w-full h-10 rounded-md border border-[var(--border-hairline)] bg-[var(--surface)] px-3 pe-10 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[#DC2626]/40 focus:border-[#DC2626]"
+                  />
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    onClick={() => setShowWipePassword((v) => !v)}
+                    aria-label={showWipePassword ? (isAr ? 'إخفاء كلمة المرور' : 'Hide password') : (isAr ? 'إظهار كلمة المرور' : 'Show password')}
+                    className="absolute inset-y-0 end-0 px-3 flex items-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    {showWipePassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={wipeConfirmChecked}
+                  disabled={wipeBusy}
+                  onChange={(ev) => {
+                    setWipeConfirmChecked(ev.target.checked);
+                    if (wipeError) setWipeError(null);
+                  }}
+                  className="mt-0.5 h-4 w-4 rounded border-[var(--border-hairline)] accent-[#DC2626] cursor-pointer"
+                />
+                <span className="text-[var(--text-secondary)] leading-relaxed">
+                  {isAr
+                    ? 'أؤكد فهمي أن هذا الإجراء سيحذف جميع البيانات والتفاصيل نهائياً ولا يمكن التراجع عنه.'
+                    : 'I understand this action permanently deletes all operational data and cannot be undone.'}
+                </span>
+              </label>
+
+              {wipeError && (
+                <div role="alert" className="rounded-md border border-[#DC2626]/35 bg-[#DC2626]/10 px-3 py-2 text-xs font-medium text-[#B91C1C] dark:text-[#FCA5A5]">
+                  {wipeError}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-[var(--border-hairline)] bg-[var(--surface-subtle)]">
+              <button
+                type="button"
+                disabled={wipeBusy}
+                onClick={closeWipeModal}
+                className="h-9 px-4 rounded-md border border-[var(--border-hairline)] text-xs font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+              >
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button
+                type="submit"
+                disabled={wipeBusy || !wipePassword || !wipeConfirmChecked}
+                className="h-9 px-4 rounded-md bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>
+                  {wipeBusy
+                    ? (isAr ? 'جارٍ التحقق والحذف...' : 'Verifying & Deleting...')
+                    : (isAr ? 'تأكيد الحذف النهائي' : 'Confirm Permanent Delete')}
+                </span>
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

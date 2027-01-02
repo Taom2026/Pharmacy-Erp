@@ -33,6 +33,7 @@ const ACTION_MAP: Record<string, AuditActionMeta> = {
   BRANCH_CREATED: { labelAr: 'إضافة فرع جديد', labelEn: 'Branch Created', category: 'admin', status: 'success' },
   BRANCH_MODE_CHANGED: { labelAr: 'تغيير وضع الفروع المتعددة', labelEn: 'Multi-Branch Mode Changed', category: 'system', status: 'warning' },
   SYSTEM_SEED: { labelAr: 'تهيئة البيانات الأساسية', labelEn: 'System Initialized', category: 'system', status: 'info' },
+  ALL_DATA_WIPED: { labelAr: 'حذف جميع البيانات التشغيلية', labelEn: 'All Operational Data Wiped', category: 'security', status: 'warning' },
 
   PRODUCT_CREATED: { labelAr: 'إضافة دواء / مستحضر', labelEn: 'Medicine Added', category: 'inventory', status: 'success' },
   PRODUCT_UPDATED: { labelAr: 'تعديل بيانات دواء', labelEn: 'Medicine Updated', category: 'inventory', status: 'info' },
