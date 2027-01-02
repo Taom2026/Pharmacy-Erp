@@ -6,7 +6,7 @@ import { Language, Organization, RoleId, Theme } from '../types/erp';
  */
 export const SYSTEM_BRAND = Object.freeze({
   name: 'TOM Pharmacy ERP',
-  version: '1.0.1',
+  version: '1.0.2',
   releaseType: 'Official Stable Release',
   releaseChannel: 'Production',
 } as const);
