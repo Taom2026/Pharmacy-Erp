@@ -37,6 +37,7 @@ const ACTION_MAP: Record<string, AuditActionMeta> = {
 
   PRODUCT_CREATED: { labelAr: 'إضافة دواء / مستحضر', labelEn: 'Medicine Added', category: 'inventory', status: 'success' },
   PRODUCT_UPDATED: { labelAr: 'تعديل بيانات دواء', labelEn: 'Medicine Updated', category: 'inventory', status: 'info' },
+  PACKAGING_CONFIG_UPDATED: { labelAr: 'تعديل وحدات التعبئة والبيع', labelEn: 'Packaging Units Updated', category: 'inventory', status: 'warning' },
   PRODUCTS_IMPORTED: { labelAr: 'استيراد قائمة أدوية', labelEn: 'Medicines Imported', category: 'inventory', status: 'success' },
   STOCK_ADJUSTED: { labelAr: 'تسوية رصيد المخزون', labelEn: 'Stock Adjusted', category: 'inventory', status: 'warning' },
   BRANCH_TRANSFER: { labelAr: 'تحويل مخزون بين الفروع', labelEn: 'Branch Stock Transfer', category: 'inventory', status: 'info' },

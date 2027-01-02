@@ -27,6 +27,14 @@ import {
 import { loadHardwareSettings } from '../../store/hardwareStore';
 import { getActiveOrgBanks } from '../../store/paymentsHelper';
 import { ErpState, Language, Organization, PermissionId, Product, PurchaseInvoice } from '../../types/erp';
+import {
+  findProductUnit,
+  getAvailableUnitsForProduct,
+  getNormalizedProductUnits,
+  getUnitDisplayName,
+  hasMultiLevelPackaging,
+  resolveProductDefaultUnit,
+} from '../../store/packagingUnitsHelper';
 import { PrintDocumentFooter, PrintDocumentHeader } from './PrintDocumentFrame';
 
 interface DraftStockLine {
@@ -42,6 +50,10 @@ interface DraftStockLine {
   lotNumber: string;
   expiryDate: string;
   qty: number;
+  unitId?: string;
+  unitName?: string;
+  conversionFactor?: number;
+  baseQty?: number;
   unitCostMinor: number;
   sellingPriceMinor: number;
   discountMinor: number;
@@ -120,6 +132,7 @@ export function NewStockEntryView({
   const [lineLot, setLineLot] = useState('');
   const [lineExpiry, setLineExpiry] = useState('');
   const [lineQty, setLineQty] = useState('1');
+  const [lineUnitId, setLineUnitId] = useState('');
   const [lineCost, setLineCost] = useState('');
   const [lineSell, setLineSell] = useState('');
   const [lineDiscount, setLineDiscount] = useState('0');
@@ -193,10 +206,14 @@ export function NewStockEntryView({
       .slice(0, 30);
   }, [products, medicineSearch]);
 
-  const populateFromProduct = (p: Product, scannedHint?: string) => {
+  const populateFromProduct = (p: Product, scannedHint?: string, matchedUnitId?: string) => {
     setSelectedProductId(p.id);
-    setLineCost((p.costPriceMinor / 100).toFixed(2));
-    setLineSell((p.salePriceMinor / 100).toFixed(2));
+    const preferredUnit = matchedUnitId
+      ? findProductUnit(p, matchedUnitId) ?? resolveProductDefaultUnit(p, 'purchase')
+      : resolveProductDefaultUnit(p, 'purchase');
+    setLineUnitId(preferredUnit.id);
+    setLineCost((preferredUnit.purchasePriceMinor / 100).toFixed(2));
+    setLineSell((preferredUnit.salePriceMinor / 100).toFixed(2));
     setLineDiscount('0');
     setLineQty('1');
     setLineError(null);
@@ -204,11 +221,12 @@ export function NewStockEntryView({
       setLineLot('');
       setLineExpiry('');
     }
+    const unitLabel = hasMultiLevelPackaging(p) ? ` · ${getUnitDisplayName(preferredUnit, language)}` : '';
     setScanBanner({
       kind: 'ok',
       text: isAr
-        ? `تم جلب الدواء: ${p.tradeNameAr}${scannedHint ? ` (${scannedHint})` : ''} — أدخل الكمية والتشغيلة وتاريخ الصلاحية.`
-        : `Loaded medicine: ${p.tradeNameEn}${scannedHint ? ` (${scannedHint})` : ''} — enter qty, batch number, and expiry date.`,
+        ? `تم جلب الدواء: ${p.tradeNameAr}${unitLabel}${scannedHint ? ` (${scannedHint})` : ''} — أدخل الكمية والتشغيلة وتاريخ الصلاحية.`
+        : `Loaded medicine: ${p.tradeNameEn}${unitLabel}${scannedHint ? ` (${scannedHint})` : ''} — enter qty, batch number, and expiry date.`,
     });
   };
 
@@ -225,10 +243,10 @@ export function NewStockEntryView({
     setBarcodeInput('');
     if (result.status === 'found' && result.product) {
       playScannerBeep('ok', hwConfig.scanner.soundEnabled);
-      populateFromProduct(result.product, normalized);
+      populateFromProduct(result.product, normalized, result.matchedUnit?.id);
     } else if (result.status === 'duplicate' && result.product) {
       playScannerBeep('ok', hwConfig.scanner.soundEnabled);
-      populateFromProduct(result.product, `${normalized} · match`);
+      populateFromProduct(result.product, `${normalized} · match`, result.matchedUnit?.id);
     } else {
       playScannerBeep('error', hwConfig.scanner.soundEnabled);
       setUnknownBarcode(normalized);
@@ -300,6 +318,14 @@ export function NewStockEntryView({
       return;
     }
 
+    const selectedUnit = hasMultiLevelPackaging(selectedProduct)
+      ? findProductUnit(selectedProduct, lineUnitId) ?? resolveProductDefaultUnit(selectedProduct, 'purchase')
+      : resolveProductDefaultUnit(selectedProduct, 'purchase');
+    const factor = Math.max(1, selectedUnit.multiplier);
+    const hasPkg = hasMultiLevelPackaging(selectedProduct);
+    const unitName = hasPkg ? getUnitDisplayName(selectedUnit, language) : undefined;
+    const baseQty = qty * factor;
+
     const entry: DraftStockLine = {
       id: editingLineId ?? makeLineId(),
       productId: selectedProduct.id,
@@ -313,8 +339,12 @@ export function NewStockEntryView({
       lotNumber,
       expiryDate: lineExpiry,
       qty,
+      unitId: hasPkg ? selectedUnit.id : undefined,
+      unitName,
+      conversionFactor: factor,
+      baseQty,
       unitCostMinor: costMinor,
-      sellingPriceMinor: sellMinor > 0 ? sellMinor : selectedProduct.salePriceMinor,
+      sellingPriceMinor: sellMinor > 0 ? sellMinor : selectedUnit.salePriceMinor,
       discountMinor,
     };
 
@@ -322,18 +352,26 @@ export function NewStockEntryView({
       setLines((prev) => prev.map((l) => (l.id === editingLineId ? entry : l)));
       setEditingLineId(null);
     } else {
-      // Only merge if SAME medicine + SAME batch number + SAME expiry date; different batches remain separate!
+      // Only merge if SAME medicine + SAME batch number + SAME expiry date + SAME purchase unit; otherwise keep separate!
       const matchIdx = lines.findIndex(
         (l) =>
           l.productId === entry.productId &&
           l.lotNumber.trim().toLowerCase() === entry.lotNumber.trim().toLowerCase() &&
-          l.expiryDate === entry.expiryDate,
+          l.expiryDate === entry.expiryDate &&
+          (l.unitId ?? 'base') === (entry.unitId ?? 'base'),
       );
       if (matchIdx >= 0) {
         setLines((prev) =>
           prev.map((l, idx) =>
             idx === matchIdx
-              ? { ...l, qty: l.qty + entry.qty, unitCostMinor: entry.unitCostMinor, sellingPriceMinor: entry.sellingPriceMinor, discountMinor: l.discountMinor + entry.discountMinor }
+              ? {
+                  ...l,
+                  qty: l.qty + entry.qty,
+                  baseQty: (l.qty + entry.qty) * (l.conversionFactor ?? 1),
+                  unitCostMinor: entry.unitCostMinor,
+                  sellingPriceMinor: entry.sellingPriceMinor,
+                  discountMinor: l.discountMinor + entry.discountMinor,
+                }
               : l,
           ),
         );
@@ -343,6 +381,7 @@ export function NewStockEntryView({
     }
 
     setSelectedProductId('');
+    setLineUnitId('');
     setLineLot('');
     setLineExpiry('');
     setLineQty('1');
@@ -355,7 +394,7 @@ export function NewStockEntryView({
   };
 
   // Summary totals (integer minor units)
-  const totalQty = lines.reduce((s, l) => s + l.qty, 0);
+  const totalQty = lines.reduce((s, l) => s + (l.baseQty ?? l.qty), 0);
   const subtotalMinor = lines.reduce((s, l) => s + l.qty * l.unitCostMinor, 0);
   const totalDiscountMinor = lines.reduce((s, l) => s + l.discountMinor, 0);
   const additionalCostsMinor = Math.max(0, Math.round((Number(additionalCostsInput) || 0) * 100));
@@ -500,6 +539,9 @@ export function NewStockEntryView({
         lotNumber: l.lotNumber,
         expiryDate: l.expiryDate,
         qty: l.qty,
+        unitId: l.unitId,
+        unitName: l.unitName,
+        conversionFactor: l.conversionFactor,
         unitCostMinor: l.unitCostMinor,
         sellingPriceMinor: l.sellingPriceMinor,
         discountMinor: l.discountMinor,
@@ -576,8 +618,14 @@ export function NewStockEntryView({
                   <td className="py-2 px-3 font-medium">{p ? (isAr ? p.tradeNameAr : p.tradeNameEn) : inv.productId}</td>
                   <td className="py-2 px-3 font-mono" dir="ltr">{inv.lotNumber}</td>
                   <td className="py-2 px-3 font-mono" dir="ltr">{inv.expiryDate}</td>
-                  <td className="py-2 px-3 font-mono text-end">{inv.qty}</td>
-                  <td className="py-2 px-3 font-mono text-end" dir="ltr">{formatMoneyMinor(inv.unitCostMinor)}</td>
+                  <td className="py-2 px-3 font-mono text-end">
+                    {inv.purchaseUnitQty && inv.unitName && (inv.conversionFactor ?? 1) > 1
+                      ? `${inv.purchaseUnitQty} ${inv.unitName} (${inv.qty})`
+                      : inv.qty}
+                  </td>
+                  <td className="py-2 px-3 font-mono text-end" dir="ltr">
+                    {formatMoneyMinor(inv.purchaseUnitCostMinor ?? inv.unitCostMinor)}
+                  </td>
                   <td className="py-2 px-3 font-mono text-end font-semibold" dir="ltr">{formatMoneyMinor(inv.totalMinor)}</td>
                 </tr>
               );
@@ -826,6 +874,41 @@ export function NewStockEntryView({
             <span className="text-[var(--text-muted)]">{isAr ? 'الكمية *' : 'Qty *'}</span>
             <input type="number" min="1" step="1" value={lineQty} onChange={(e) => setLineQty(e.target.value)} dir="ltr" className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono" />
           </label>
+          {selectedProduct && hasMultiLevelPackaging(selectedProduct) && (() => {
+            const pUnits = getAvailableUnitsForProduct(selectedProduct, 'purchase');
+            const normAll = getNormalizedProductUnits(selectedProduct);
+            const baseU = normAll[normAll.length - 1];
+            const activeU = findProductUnit(selectedProduct, lineUnitId) ?? resolveProductDefaultUnit(selectedProduct, 'purchase');
+            const parsedQty = Math.max(0, Math.round(Number(lineQty) || 0));
+            return (
+              <label className="space-y-1">
+                <span className="text-[var(--text-muted)]">{isAr ? 'وحدة الشراء' : 'Purchase Unit'}</span>
+                <select
+                  value={activeU.id}
+                  onChange={(e) => {
+                    const nextU = findProductUnit(selectedProduct, e.target.value);
+                    if (!nextU) return;
+                    setLineUnitId(nextU.id);
+                    setLineCost((nextU.purchasePriceMinor / 100).toFixed(2));
+                    setLineSell((nextU.salePriceMinor / 100).toFixed(2));
+                  }}
+                  className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-[var(--accent)] font-medium"
+                >
+                  {pUnits.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {getUnitDisplayName(u, language)}
+                      {u.multiplier > 1 ? ` (×${u.multiplier})` : ''}
+                    </option>
+                  ))}
+                </select>
+                {parsedQty > 0 && activeU.multiplier > 1 && baseU && (
+                  <div className="text-[10px] text-[var(--accent)] font-mono">
+                    = {parsedQty * activeU.multiplier} {getUnitDisplayName(baseU, language)}
+                  </div>
+                )}
+              </label>
+            );
+          })()}
           <label className="space-y-1">
             <span className="text-[var(--text-muted)]">{isAr ? 'سعر الشراء *' : 'Cost Price *'}</span>
             <input type="number" min="0.01" step="0.01" value={lineCost} onChange={(e) => setLineCost(e.target.value)} dir="ltr" className="w-full h-9 px-2.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] font-mono" />
@@ -889,7 +972,14 @@ export function NewStockEntryView({
                     <td className="py-2 px-3 font-semibold">{isAr ? l.productNameAr : l.productNameEn}</td>
                     <td className="py-2 px-3 font-mono" dir="ltr">{l.lotNumber}</td>
                     <td className="py-2 px-3 font-mono" dir="ltr">{l.expiryDate}</td>
-                    <td className="py-2 px-3 font-mono text-end">{l.qty}</td>
+                    <td className="py-2 px-3 font-mono text-end">
+                      <div>{l.qty}{l.unitName ? ` ${l.unitName}` : ''}</div>
+                      {(l.conversionFactor ?? 1) > 1 && (
+                        <div className="text-[10px] text-[var(--text-muted)]">
+                          = {l.baseQty ?? l.qty * (l.conversionFactor ?? 1)} {isAr ? 'وحدة صغرى' : 'base'}
+                        </div>
+                      )}
+                    </td>
                     <td className="py-2 px-3 font-mono text-end" dir="ltr">{formatMoneyMinor(l.unitCostMinor)}</td>
                     <td className="py-2 px-3 font-mono text-end" dir="ltr">{formatMoneyMinor(l.sellingPriceMinor)}</td>
                     <td className="py-2 px-3 font-mono text-end" dir="ltr">{formatMoneyMinor(l.discountMinor)}</td>
@@ -900,6 +990,7 @@ export function NewStockEntryView({
                         onClick={() => {
                           setEditingLineId(l.id);
                           setSelectedProductId(l.productId);
+                          setLineUnitId(l.unitId ?? '');
                           setLineLot(l.lotNumber);
                           setLineExpiry(l.expiryDate);
                           setLineQty(String(l.qty));
@@ -1141,7 +1232,10 @@ export function NewStockEntryView({
                     <td className="py-1.5 px-2 font-medium">{isAr ? l.productNameAr : l.productNameEn}</td>
                     <td className="py-1.5 px-2 font-mono" dir="ltr">{l.lotNumber}</td>
                     <td className="py-1.5 px-2 font-mono" dir="ltr">{l.expiryDate}</td>
-                    <td className="py-1.5 px-2 font-mono text-end">{l.qty}</td>
+                    <td className="py-1.5 px-2 font-mono text-end">
+                      {l.qty}{l.unitName ? ` ${l.unitName}` : ''}
+                      {(l.conversionFactor ?? 1) > 1 ? ` (=${l.baseQty ?? l.qty * (l.conversionFactor ?? 1)})` : ''}
+                    </td>
                     <td className="py-1.5 px-2 font-mono text-end font-semibold" dir="ltr">{formatMoneyMinor(l.qty * l.unitCostMinor - l.discountMinor)}</td>
                   </tr>
                 ))}

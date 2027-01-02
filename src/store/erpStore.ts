@@ -21,6 +21,7 @@ import {
   JournalLine,
   Language,
   Organization,
+  PackagingUnitConfig,
   PaymentVoucher,
   PermissionId,
   Prescription,
@@ -34,6 +35,11 @@ import {
   Supplier,
   SyncOutboxEvent,
 } from '../types/erp';
+import {
+  allocateMinorTotalAcrossSlices,
+  findProductUnit,
+  validatePackagingUnits,
+} from './packagingUnitsHelper';
 import {
   BeneficiaryType,
   ContractInvoiceSnapshot,
@@ -379,7 +385,15 @@ export async function postSaleTransaction(
     bankId?: string | null;
     bankReferenceNo?: string | null;
     payments?: PaymentSplitInput[];
-    items: { productId: string; qty: number }[];
+    items: {
+      productId: string;
+      /** Quantity in selected packaging unit (defaults to base units when no unitId/conversionFactor provided). */
+      qty: number;
+      unitId?: string;
+      unitName?: string;
+      conversionFactor?: number;
+      unitSalePriceMinor?: number;
+    }[];
     prescriptionId?: string | null;
     invoiceType?: 'cash' | 'medical_contract';
     requestedDiscountMinor?: number;
@@ -418,14 +432,36 @@ export async function postSaleTransaction(
     if (rx.status === 'dispensed') return { ok: false, error: 'Prescription has already been dispensed' };
   }
 
-  // FEFO batch allocation across non-expired branch stock only
+  // FEFO batch allocation across non-expired branch stock only (all inventory tracked in smallest base unit)
   for (const item of input.items) {
-    const reqQty = Math.trunc(item.qty);
-    if (!Number.isFinite(item.qty) || reqQty <= 0 || reqQty !== item.qty) {
+    const reqUnitQty = Math.trunc(item.qty);
+    if (!Number.isFinite(item.qty) || reqUnitQty <= 0 || reqUnitQty !== item.qty) {
       return { ok: false, error: 'Quantity must be a positive whole number' };
     }
     const product = state.products.find((p) => p.id === item.productId && p.orgId === input.orgId);
     if (!product) return { ok: false, error: 'Product not found in organization catalog' };
+
+    // Authoritatively resolve packaging unit from product definition (prevents client price tampering)
+    const matchedPkgUnit = item.unitId
+      ? findProductUnit(product, item.unitId, item.unitName)
+      : item.unitName && item.conversionFactor && item.conversionFactor > 1
+        ? findProductUnit(product, undefined, item.unitName)
+        : undefined;
+    const isPackagedLine = Boolean(matchedPkgUnit || item.unitId || (item.conversionFactor && item.conversionFactor > 1));
+    const conversionFactor = matchedPkgUnit
+      ? Math.max(1, Math.trunc(matchedPkgUnit.multiplier))
+      : Math.max(1, Math.trunc(item.conversionFactor ?? 1));
+    const resolvedUnitName = matchedPkgUnit
+      ? (matchedPkgUnit.nameAr || matchedPkgUnit.name)
+      : item.unitName;
+    const resolvedUnitId = matchedPkgUnit?.id ?? item.unitId;
+    const unitSalePriceMinor = matchedPkgUnit
+      ? Math.max(0, Math.round(matchedPkgUnit.salePriceMinor))
+      : isPackagedLine && typeof item.unitSalePriceMinor === 'number' && item.unitSalePriceMinor >= 0
+        ? Math.round(item.unitSalePriceMinor)
+        : product.salePriceMinor;
+
+    const reqBaseQty = reqUnitQty * conversionFactor;
 
     const allBranchBatches = updatedBatches.filter(
       (b) => b.orgId === input.orgId && b.branchId === input.branchId && b.productId === product.id && b.qty > 0
@@ -438,36 +474,66 @@ export async function postSaleTransaction(
       .reduce((sum, b) => sum + b.qty, 0);
 
     const available = eligibleBatches.reduce((sum, b) => sum + b.qty, 0);
-    if (available < reqQty) {
+    if (available < reqBaseQty) {
+      const availLabel = conversionFactor > 1
+        ? `${Math.floor(available / conversionFactor)} ${resolvedUnitName ?? ''} (${available} base)`
+        : `${available}`;
+      const reqLabel = conversionFactor > 1
+        ? `${reqUnitQty} ${resolvedUnitName ?? ''} (${reqBaseQty} base)`
+        : `${reqBaseQty}`;
       return {
         ok: false,
         error:
           expiredQty > 0
-            ? `Insufficient valid (non-expired) stock for ${product.tradeNameEn}: ${available} sellable, ${expiredQty} expired (blocked for patient safety)`
-            : `Insufficient stock for ${product.tradeNameEn} (${available} available, ${reqQty} requested)`,
+            ? `Insufficient valid (non-expired) stock for ${product.tradeNameEn}: ${availLabel} sellable, ${expiredQty} expired (blocked for patient safety)`
+            : `Insufficient stock for ${product.tradeNameEn} (${availLabel} available, ${reqLabel} requested)`,
       };
     }
 
-    let remaining = reqQty;
+    const slices: { batch: InventoryBatch; takeBase: number }[] = [];
+    let remainingBase = reqBaseQty;
     for (const batch of eligibleBatches) {
-      if (remaining <= 0) break;
-      const take = Math.min(batch.qty, remaining);
-      batch.qty -= take;
-      remaining -= take;
+      if (remainingBase <= 0) break;
+      const takeBase = Math.min(batch.qty, remainingBase);
+      batch.qty -= takeBase;
+      remainingBase -= takeBase;
+      slices.push({ batch, takeBase });
+    }
 
-      const lineTotal = take * product.salePriceMinor;
-      totalMinor += lineTotal;
-      totalCostMinor += take * batch.unitCostMinor;
+    // Exact integer minor-unit line total distributed across FEFO slices with zero rounding drift
+    const fullLineTotalMinor = reqUnitQty * unitSalePriceMinor;
+    const allocatedTotals = allocateMinorTotalAcrossSlices(
+      fullLineTotalMinor,
+      slices.map((s) => s.takeBase),
+    );
+
+    for (let sIdx = 0; sIdx < slices.length; sIdx++) {
+      const { batch, takeBase } = slices[sIdx];
+      const sliceTotalMinor = allocatedTotals[sIdx];
+      const exactSliceUnitQty =
+        takeBase % conversionFactor === 0 ? takeBase / conversionFactor : undefined;
+
+      totalMinor += sliceTotalMinor;
+      totalCostMinor += takeBase * batch.unitCostMinor;
 
       invoiceLines.push({
         productId: product.id,
         productName: product.tradeNameAr,
         batchId: batch.id,
         lotNumber: batch.lotNumber,
-        qty: take,
-        unitPriceMinor: product.salePriceMinor,
+        qty: takeBase,
+        unitPriceMinor: Math.round(sliceTotalMinor / takeBase),
         unitCostMinor: batch.unitCostMinor,
-        lineTotalMinor: lineTotal,
+        lineTotalMinor: sliceTotalMinor,
+        ...(isPackagedLine
+          ? {
+              unitId: resolvedUnitId,
+              unitName: resolvedUnitName,
+              unitQty: slices.length === 1 ? reqUnitQty : exactSliceUnitQty,
+              conversionFactor,
+              unitSalePriceMinor,
+            }
+          : {}),
       });
 
       newMovements.push({
@@ -477,11 +543,20 @@ export async function postSaleTransaction(
         batchId: batch.id,
         productId: product.id,
         type: 'sale',
-        qtyDelta: -take,
+        qtyDelta: -takeBase,
         refDoc: receiptNo,
-        note: `POS sale (${input.paymentMethod})`,
+        note: isPackagedLine && resolvedUnitName
+          ? `POS sale (${input.paymentMethod}) — ${slices.length === 1 ? reqUnitQty : (exactSliceUnitQty ?? takeBase)} ${resolvedUnitName}${conversionFactor > 1 ? ` (=${takeBase} base)` : ''}`
+          : `POS sale (${input.paymentMethod})`,
         createdBy: input.actor,
         createdAt,
+        ...(isPackagedLine
+          ? {
+              unitName: resolvedUnitName,
+              unitQty: slices.length === 1 ? reqUnitQty : exactSliceUnitQty,
+              conversionFactor,
+            }
+          : {}),
       });
     }
   }
@@ -1115,6 +1190,17 @@ export async function addProduct(
     category: input.category,
     unit: input.unit,
     barcode: input.barcode,
+    altBarcodes: input.altBarcodes,
+    internalCode: input.internalCode,
+    baseUnitName: input.baseUnitName,
+    defaultPurchaseUnitId: input.defaultPurchaseUnitId,
+    defaultSaleUnitId: input.defaultSaleUnitId,
+    packageUnits: input.packageUnits,
+    dosageStrength: input.dosageStrength,
+    dosageForm: input.dosageForm,
+    packageSize: input.packageSize,
+    manufacturer: input.manufacturer,
+    notes: input.notes,
     salePriceMinor: input.salePriceMinor,
     costPriceMinor: input.costPriceMinor,
     reorderLevel: input.reorderLevel,
@@ -2055,21 +2141,55 @@ export async function updateProduct(
     packageSize?: string;
     notes?: string;
     category?: string;
+    unit?: string;
+    baseUnitName?: string;
+    defaultPurchaseUnitId?: string;
+    defaultSaleUnitId?: string;
+    packageUnits?: PackagingUnitConfig[];
   }
 ): Promise<{ ok: true; state: ErpState } | { ok: false; error: string }> {
   const existing = state.products.find((p) => p.id === input.productId && p.orgId === input.orgId);
   if (!existing) return { ok: false, error: 'Product not found' };
-  const duplicate = state.products.some(
-    (p) => p.orgId === input.orgId && p.id !== input.productId && p.barcode === input.barcode.trim()
-  );
+  const cleanedBarcode = input.barcode.trim();
+  const bcNeedle = cleanedBarcode.toLowerCase();
+  const duplicate = state.products.some((p) => {
+    if (p.orgId !== input.orgId || p.id === input.productId) return false;
+    if (p.barcode && p.barcode.trim().toLowerCase() === bcNeedle) return true;
+    if ((p.altBarcodes ?? []).some((b) => b.trim().toLowerCase() === bcNeedle)) return true;
+    if ((p.packageUnits ?? []).some((u) => u.barcode && u.barcode.trim().toLowerCase() === bcNeedle)) return true;
+    return false;
+  });
   if (duplicate) return { ok: false, error: 'Barcode already exists in this organization catalog' };
   if (input.salePriceMinor <= 0 || input.costPriceMinor < 0) {
     return { ok: false, error: 'Prices must be valid non-negative numbers' };
   }
 
+  let validatedUnits: PackagingUnitConfig[] | undefined = existing.packageUnits;
+  if (input.packageUnits !== undefined) {
+    if (input.packageUnits.length === 0) {
+      validatedUnits = undefined;
+    } else {
+      const pkgCheck = validatePackagingUnits(
+        input.packageUnits,
+        state.products,
+        input.orgId,
+        cleanedBarcode,
+        input.productId,
+      );
+      if (!pkgCheck.ok) {
+        return { ok: false, error: pkgCheck.errorAr ?? pkgCheck.errorEn ?? 'Invalid packaging configuration' };
+      }
+      validatedUnits = pkgCheck.normalized;
+    }
+  }
+
+  const prevPkgSig = JSON.stringify(existing.packageUnits ?? []);
+  const nextPkgSig = JSON.stringify(validatedUnits ?? []);
+  const packagingChanged = input.packageUnits !== undefined && prevPkgSig !== nextPkgSig;
+
   const updated: Product = {
     ...existing,
-    barcode: input.barcode.trim(),
+    barcode: cleanedBarcode,
     salePriceMinor: input.salePriceMinor,
     costPriceMinor: input.costPriceMinor,
     reorderLevel: Math.max(0, input.reorderLevel),
@@ -2083,16 +2203,23 @@ export async function updateProduct(
     packageSize: input.packageSize !== undefined ? input.packageSize.trim() || undefined : existing.packageSize,
     notes: input.notes !== undefined ? input.notes.trim() || undefined : existing.notes,
     category: input.category?.trim() ? input.category.trim() : existing.category,
+    unit: input.unit?.trim() ? input.unit.trim() : existing.unit,
+    baseUnitName: input.baseUnitName !== undefined ? input.baseUnitName.trim() || undefined : existing.baseUnitName,
+    defaultPurchaseUnitId: input.defaultPurchaseUnitId !== undefined ? input.defaultPurchaseUnitId || undefined : existing.defaultPurchaseUnitId,
+    defaultSaleUnitId: input.defaultSaleUnitId !== undefined ? input.defaultSaleUnitId || undefined : existing.defaultSaleUnitId,
+    packageUnits: validatedUnits,
     version: existing.version + 1,
   };
   const { audit, outboxEvent } = await appendAuditAndOutbox(state, {
     orgId: input.orgId,
     branchId: input.branchId,
     actor: input.actor,
-    action: 'PRODUCT_UPDATED',
+    action: packagingChanged ? 'PACKAGING_CONFIG_UPDATED' : 'PRODUCT_UPDATED',
     resourceType: 'product',
     resourceId: updated.sku,
-    summary: `Updated ${updated.tradeNameEn} v${updated.version} (${(updated.salePriceMinor / 100).toFixed(2)} SDG)`,
+    summary: packagingChanged
+      ? `Updated packaging units for ${updated.tradeNameEn} v${updated.version} (${(updated.packageUnits ?? []).map((u) => `${u.name}×${u.multiplier}`).join(', ') || 'single unit'})`
+      : `Updated ${updated.tradeNameEn} v${updated.version} (${(updated.salePriceMinor / 100).toFixed(2)} SDG)`,
     eventType: 'product.updated',
   });
   return {
@@ -2119,15 +2246,32 @@ export async function addProductValidated(
       if (p.orgId !== productInput.orgId) return false;
       if (p.barcode && p.barcode.trim().toLowerCase() === needle) return true;
       if ((p.altBarcodes ?? []).some((b) => b.trim().toLowerCase() === needle)) return true;
-      if ((p.packageUnits ?? []).some((u) => u.barcode.trim().toLowerCase() === needle)) return true;
+      if ((p.packageUnits ?? []).some((u) => u.barcode && u.barcode.trim().toLowerCase() === needle)) return true;
       return false;
     });
     if (duplicate) {
       return { ok: false, error: `Duplicate barcode (${bc}) already assigned to ${duplicate.tradeNameAr}` };
     }
   }
+  let normalizedPackageUnits: PackagingUnitConfig[] | undefined;
+  if (productInput.packageUnits && productInput.packageUnits.length > 0) {
+    const pkgCheck = validatePackagingUnits(
+      productInput.packageUnits,
+      state.products,
+      productInput.orgId,
+      bc,
+    );
+    if (!pkgCheck.ok) {
+      return { ok: false, error: pkgCheck.errorAr ?? pkgCheck.errorEn ?? 'Invalid packaging configuration' };
+    }
+    normalizedPackageUnits = pkgCheck.normalized;
+  }
   if (productInput.salePriceMinor <= 0) return { ok: false, error: 'Sale price must be greater than zero' };
-  const next = await addProduct(state, { ...productInput, barcode: bc });
+  const next = await addProduct(state, {
+    ...productInput,
+    barcode: bc,
+    packageUnits: normalizedPackageUnits,
+  });
   const created = next.products[0];
   return { ok: true, state: next, product: created };
 }
@@ -2487,9 +2631,20 @@ export async function postPurchaseReturn(
     type: 'return_out',
     qtyDelta: -pur.qty,
     refDoc: returnNo,
-    note: input.reason || `Supplier return of ${pur.invoiceNo}`,
+    note:
+      input.reason ||
+      (pur.unitName && pur.purchaseUnitQty
+        ? `Supplier return of ${pur.invoiceNo} — ${pur.purchaseUnitQty} ${pur.unitName} (=${pur.qty} base)`
+        : `Supplier return of ${pur.invoiceNo}`),
     createdBy: input.actor,
     createdAt,
+    ...(pur.unitName
+      ? {
+          unitName: pur.unitName,
+          unitQty: pur.purchaseUnitQty,
+          conversionFactor: pur.conversionFactor,
+        }
+      : {}),
   };
   const record: PurchaseReturn = {
     id: makeId('pret'),
@@ -2507,6 +2662,13 @@ export async function postPurchaseReturn(
     journalEntryId: jeId,
     createdBy: input.actor,
     createdAt,
+    ...(pur.unitName
+      ? {
+          unitName: pur.unitName,
+          unitQty: pur.purchaseUnitQty,
+          conversionFactor: pur.conversionFactor,
+        }
+      : {}),
   };
   const updatedSuppliers =
     pur.paymentMethod === 'credit'
@@ -4776,10 +4938,16 @@ export interface PurchaseBatchLineInput {
   productId: string;
   lotNumber: string;
   expiryDate: string; // YYYY-MM-DD
+  /** Quantity in the selected purchase unit (converted to base units using conversionFactor). */
   qty: number;
+  /** Purchase cost per 1 selected purchase unit in integer minor units. */
   unitCostMinor: number;
   sellingPriceMinor?: number;
   discountMinor?: number;
+  /** Optional packaging unit metadata (defaults to base unit factor = 1). */
+  unitId?: string;
+  unitName?: string;
+  conversionFactor?: number;
 }
 
 export interface PurchaseBatchEntryInput {
@@ -4919,14 +5087,31 @@ export async function postPurchaseBatchEntry(
 
   for (let i = 0; i < input.lines.length; i += 1) {
     const line = input.lines[i];
-    const qty = Math.round(line.qty);
-    const cost = Math.round(line.unitCostMinor);
+    const prod = state.products.find((p) => p.id === line.productId && p.orgId === input.orgId);
+    const matchedPkgUnit = prod && (line.unitId || (line.unitName && line.conversionFactor && line.conversionFactor > 1))
+      ? findProductUnit(prod, line.unitId, line.unitName)
+      : undefined;
+    const isPackagedLine = Boolean(matchedPkgUnit || line.unitId || (line.conversionFactor && line.conversionFactor > 1));
+    const conversionFactor = matchedPkgUnit
+      ? Math.max(1, Math.trunc(matchedPkgUnit.multiplier))
+      : Math.max(1, Math.trunc(line.conversionFactor ?? 1));
+    const resolvedUnitName = matchedPkgUnit
+      ? (matchedPkgUnit.nameAr || matchedPkgUnit.name)
+      : line.unitName;
+    const resolvedUnitId = matchedPkgUnit?.id ?? line.unitId;
+
+    const purchaseUnitQty = Math.round(line.qty);
+    const purchaseUnitCostMinor = Math.round(line.unitCostMinor);
     const disc = Math.max(0, Math.round(line.discountMinor ?? 0));
-    const lineNet = qty * cost - disc;
+    const lineGross = purchaseUnitQty * purchaseUnitCostMinor;
+    const lineNet = lineGross - disc;
+    const baseQty = purchaseUnitQty * conversionFactor;
+    const baseUnitCostMinor = Math.max(0, Math.round(lineGross / baseQty));
     const lotNumber = line.lotNumber.trim() || `LOT-${Date.now().toString().slice(-4)}-${i + 1}`;
     const batchId = makeId('bat');
 
     // Never merge distinct batches into one record — always create a dedicated InventoryBatch entry.
+    // All internal inventory balances & batch unit costs use the medicine's smallest base stock unit.
     newBatches.push({
       id: batchId,
       orgId: input.orgId,
@@ -4935,8 +5120,8 @@ export async function postPurchaseBatchEntry(
       warehouse: 'Main Store',
       lotNumber,
       expiryDate: line.expiryDate,
-      qty,
-      unitCostMinor: cost,
+      qty: baseQty,
+      unitCostMinor: baseUnitCostMinor,
     });
 
     newMovements.push({
@@ -4946,14 +5131,24 @@ export async function postPurchaseBatchEntry(
       batchId,
       productId: line.productId,
       type: 'purchase',
-      qtyDelta: qty,
+      qtyDelta: baseQty,
       refDoc: invoiceNo,
-      note: input.notes?.trim() || `Stock entry ${invoiceNo}`,
+      note: isPackagedLine && resolvedUnitName
+        ? `${input.notes?.trim() || `Stock entry ${invoiceNo}`} — ${purchaseUnitQty} ${resolvedUnitName}${conversionFactor > 1 ? ` (=${baseQty} base)` : ''}`
+        : input.notes?.trim() || `Stock entry ${invoiceNo}`,
       createdBy: input.actor,
       createdAt,
+      ...(isPackagedLine
+        ? {
+            unitName: resolvedUnitName,
+            unitQty: purchaseUnitQty,
+            conversionFactor,
+          }
+        : {}),
     });
 
-    if (typeof line.sellingPriceMinor === 'number' && line.sellingPriceMinor > 0) {
+    // Only auto-update product base salePriceMinor when purchased in base unit (factor === 1)
+    if (conversionFactor === 1 && typeof line.sellingPriceMinor === 'number' && line.sellingPriceMinor > 0) {
       updatedProductPrices.set(line.productId, Math.round(line.sellingPriceMinor));
     }
 
@@ -4968,8 +5163,8 @@ export async function postPurchaseBatchEntry(
       productId: line.productId,
       lotNumber,
       expiryDate: line.expiryDate,
-      qty,
-      unitCostMinor: cost,
+      qty: baseQty,
+      unitCostMinor: baseUnitCostMinor,
       totalMinor: lineNet,
       discountMinor: disc,
       additionalCostsMinor: i === 0 ? additionalCostsMinor : 0,
@@ -4987,6 +5182,15 @@ export async function postPurchaseBatchEntry(
       idempotencyKey: i === 0 ? input.idempotencyKey : undefined,
       journalEntryId: jeId,
       createdAt,
+      ...(isPackagedLine
+        ? {
+            unitId: resolvedUnitId,
+            unitName: resolvedUnitName,
+            purchaseUnitQty,
+            purchaseUnitCostMinor,
+            conversionFactor,
+          }
+        : {}),
     });
   }
 

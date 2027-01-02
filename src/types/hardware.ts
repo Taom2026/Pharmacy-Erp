@@ -95,6 +95,7 @@ export interface NativeHardwareCapabilities {
 export interface ReceiptLineData {
   name: string;
   qty: number;
+  unitName?: string;
   unitPriceMinor: number;
   lineTotalMinor: number;
   lotNumber?: string;

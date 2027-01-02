@@ -174,13 +174,21 @@ export function buildReceiptPrintData(params: {
     paymentMethodLabel: headerPaymentLabel,
     paymentLines,
     customerName: invoice.customerName ? invoice.customerName : null,
-    lines: invoice.lines.map((line) => ({
-      name: line.productName,
-      qty: line.qty,
-      unitPriceMinor: line.unitPriceMinor,
-      lineTotalMinor: line.lineTotalMinor,
-      lotNumber: line.lotNumber,
-    })),
+    lines: invoice.lines.map((line) => {
+      const displayQty = typeof line.unitQty === 'number' && line.unitQty > 0 ? line.unitQty : line.qty;
+      const displayPrice =
+        typeof line.unitSalePriceMinor === 'number' && line.unitSalePriceMinor >= 0
+          ? line.unitSalePriceMinor
+          : line.unitPriceMinor;
+      return {
+        name: line.unitName ? `${line.productName} (${line.unitName})` : line.productName,
+        qty: displayQty,
+        unitName: line.unitName,
+        unitPriceMinor: displayPrice,
+        lineTotalMinor: line.lineTotalMinor,
+        lotNumber: line.lotNumber,
+      };
+    }),
     subtotalMinor,
     productDiscountMinor: 0,
     customerDiscountMinor: discountMinor,

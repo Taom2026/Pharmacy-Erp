@@ -60,12 +60,20 @@ import {
   ErpModuleId,
   ErpState,
   Language,
+  PackagingUnitConfig,
   PermissionId,
   Product,
   RoleId,
   SaleInvoice,
 } from '../../types/erp';
 import { HardwareSettings } from '../../types/hardware';
+import { PackagingUnitsEditor } from './PackagingUnitsEditor';
+import {
+  buildPackagingEquivalenceLabel,
+  formatStockBreakdown,
+  getUnitDisplayName,
+  hasMultiLevelPackaging,
+} from '../../store/packagingUnitsHelper';
 
 interface SharedErpProps {
   state: ErpState;
@@ -275,7 +283,9 @@ export function DashboardView({ state, language, orgId, branchId, roleId, onNavi
                       </div>
                     </div>
                     <span className={`text-xs font-mono tabular-nums font-semibold shrink-0 ${qty === 0 ? 'text-[#DC2626]' : 'text-[#D97706] dark:text-[#F59E0B]'}`}>
-                      {isAr ? `المتاح: ${qty}` : `Qty: ${qty}`}
+                      {hasMultiLevelPackaging(prod)
+                        ? formatStockBreakdown(qty, prod, language)
+                        : (isAr ? `المتاح: ${qty}` : `Qty: ${qty}`)}
                     </span>
                   </div>
                 );
@@ -313,6 +323,9 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
     reorderLevel: '10',
     notes: '',
     requiresRx: false,
+    packageUnits: [] as PackagingUnitConfig[],
+    defaultPurchaseUnitId: '',
+    defaultSaleUnitId: '',
   });
   const [form, setForm] = useState({
     sku: '',
@@ -331,6 +344,9 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
     reorderLevel: '10',
     notes: '',
     requiresRx: false,
+    packageUnits: [] as PackagingUnitConfig[],
+    defaultPurchaseUnitId: '',
+    defaultSaleUnitId: '',
   });
 
   const products = state.products.filter((p) => p.orgId === orgId);
@@ -356,6 +372,16 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
       setFeedback({ ok: false, text: isAr ? 'سعر البيع يجب أن يكون رقماً أكبر من صفر.' : 'Sale price must be greater than zero.' });
       return;
     }
+    const baseUnitObj = form.packageUnits.length > 0 ? form.packageUnits[form.packageUnits.length - 1] : undefined;
+    const baseSaleMinor =
+      baseUnitObj && baseUnitObj.salePriceMinor && baseUnitObj.salePriceMinor > 0
+        ? baseUnitObj.salePriceMinor
+        : Math.round(saleNum * 100);
+    const baseCostMinor =
+      baseUnitObj && baseUnitObj.purchasePriceMinor && baseUnitObj.purchasePriceMinor > 0
+        ? baseUnitObj.purchasePriceMinor
+        : Math.round((Number(form.costPrice) > 0 ? Number(form.costPrice) : saleNum * 0.7) * 100);
+
     const res = await addProductValidated(state, {
       orgId,
       branchId,
@@ -370,10 +396,14 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
       packageSize: form.packageSize.trim() || undefined,
       notes: form.notes.trim() || undefined,
       category: form.category,
-      unit: form.unit,
+      unit: baseUnitObj?.name || form.unit,
+      baseUnitName: baseUnitObj ? (isAr ? baseUnitObj.nameAr || baseUnitObj.name : baseUnitObj.name) : undefined,
+      defaultPurchaseUnitId: form.defaultPurchaseUnitId || undefined,
+      defaultSaleUnitId: form.defaultSaleUnitId || undefined,
+      packageUnits: form.packageUnits.length > 0 ? form.packageUnits : undefined,
       barcode: form.barcode.trim(),
-      salePriceMinor: Math.round(saleNum * 100),
-      costPriceMinor: Math.round((Number(form.costPrice) > 0 ? Number(form.costPrice) : saleNum * 0.7) * 100),
+      salePriceMinor: baseSaleMinor,
+      costPriceMinor: baseCostMinor,
       reorderLevel: Math.max(0, Math.round(Number(form.reorderLevel) || 10)),
       requiresRx: form.requiresRx,
     });
@@ -401,6 +431,9 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
       reorderLevel: '10',
       notes: '',
       requiresRx: false,
+      packageUnits: [],
+      defaultPurchaseUnitId: '',
+      defaultSaleUnitId: '',
     });
   };
 
@@ -421,6 +454,9 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
       reorderLevel: String(p.reorderLevel),
       notes: p.notes ?? '',
       requiresRx: p.requiresRx,
+      packageUnits: p.packageUnits ? p.packageUnits.map((u) => ({ ...u })) : [],
+      defaultPurchaseUnitId: p.defaultPurchaseUnitId ?? '',
+      defaultSaleUnitId: p.defaultSaleUnitId ?? '',
     });
     setFeedback(null);
   };
@@ -428,6 +464,8 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editing) return;
+    const baseUnitObj =
+      editDraft.packageUnits.length > 0 ? editDraft.packageUnits[editDraft.packageUnits.length - 1] : undefined;
     const res = await updateProduct(state, {
       orgId,
       branchId,
@@ -447,6 +485,10 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
       costPriceMinor: Math.round(Number(editDraft.costPrice) * 100),
       reorderLevel: Math.round(Number(editDraft.reorderLevel)),
       requiresRx: editDraft.requiresRx,
+      packageUnits: editDraft.packageUnits,
+      baseUnitName: baseUnitObj ? (isAr ? baseUnitObj.nameAr || baseUnitObj.name : baseUnitObj.name) : '',
+      defaultPurchaseUnitId: editDraft.defaultPurchaseUnitId,
+      defaultSaleUnitId: editDraft.defaultSaleUnitId,
     });
     if (!res.ok) {
       setFeedback({ ok: false, text: res.error });
@@ -580,6 +622,17 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
               <input id="prod-notes" placeholder={isAr ? 'أدخل أي معلومات إضافية عن الدواء أو شروط التخزين' : 'Enter storage conditions or additional notes'} value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} className="h-9 w-full px-3 rounded-md border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
             </FormField>
           </div>
+          <PackagingUnitsEditor
+            language={language}
+            units={form.packageUnits}
+            defaultPurchaseUnitId={form.defaultPurchaseUnitId}
+            defaultSaleUnitId={form.defaultSaleUnitId}
+            fallbackCostMinor={Math.round((Number(form.costPrice) || 0) * 100)}
+            fallbackSaleMinor={Math.round((Number(form.salePrice) || 0) * 100)}
+            onChangeUnits={(next) => setForm((prev) => ({ ...prev, packageUnits: next }))}
+            onChangeDefaultPurchaseUnitId={(id) => setForm((prev) => ({ ...prev, defaultPurchaseUnitId: id }))}
+            onChangeDefaultSaleUnitId={(id) => setForm((prev) => ({ ...prev, defaultSaleUnitId: id }))}
+          />
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
             <label className="flex items-center gap-2 text-[var(--text-secondary)]">
               <input type="checkbox" checked={form.requiresRx} onChange={(e) => setForm({ ...form, requiresRx: e.target.checked })} />
@@ -626,6 +679,18 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
               <input value={editDraft.notes} onChange={(e) => setEditDraft({ ...editDraft, notes: e.target.value })} placeholder={isAr ? 'ملاحظات إضافية' : 'Additional notes'} className="h-9 w-full px-3 rounded border border-[var(--border-hairline)] bg-[var(--surface-subtle)]" />
             </FormField>
           </div>
+          <PackagingUnitsEditor
+            language={language}
+            units={editDraft.packageUnits}
+            defaultPurchaseUnitId={editDraft.defaultPurchaseUnitId}
+            defaultSaleUnitId={editDraft.defaultSaleUnitId}
+            fallbackCostMinor={Math.round((Number(editDraft.costPrice) || 0) * 100)}
+            fallbackSaleMinor={Math.round((Number(editDraft.salePrice) || 0) * 100)}
+            onChangeUnits={(next) => setEditDraft((prev) => ({ ...prev, packageUnits: next }))}
+            onChangeDefaultPurchaseUnitId={(id) => setEditDraft((prev) => ({ ...prev, defaultPurchaseUnitId: id }))}
+            onChangeDefaultSaleUnitId={(id) => setEditDraft((prev) => ({ ...prev, defaultSaleUnitId: id }))}
+            defaultExpanded={editDraft.packageUnits.length > 0}
+          />
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-hairline)]">
             <label className="flex items-center gap-2 text-[var(--text-secondary)]">
               <input type="checkbox" checked={editDraft.requiresRx} onChange={(e) => setEditDraft({ ...editDraft, requiresRx: e.target.checked })} />
@@ -684,7 +749,19 @@ export function ProductsView({ state, language, orgId, branchId, actor, branding
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] text-[var(--text-muted)]">{p.genericName}{p.requiresRx ? ' · Rx' : ''} · v{p.version}</div>
+                    <div className="text-[11px] text-[var(--text-muted)]">
+                      {p.genericName}{p.requiresRx ? ' · Rx' : ''} · v{p.version}
+                      {hasMultiLevelPackaging(p) && p.packageUnits && (
+                        <span className="ms-2 text-[var(--accent)] font-medium">
+                          · {buildPackagingEquivalenceLabel(p.packageUnits, language)}
+                        </span>
+                      )}
+                    </div>
+                    {hasMultiLevelPackaging(p) && (
+                      <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+                        {isAr ? 'الرصيد:' : 'Stock:'} {formatStockBreakdown(branchSellable, p, language)}
+                      </div>
+                    )}
                   </td>
                   <td className="py-2.5 px-4 font-mono" dir="ltr">{p.barcode}</td>
                   <td className="py-2.5 px-4 text-[var(--text-secondary)]">{p.category}</td>
@@ -973,7 +1050,14 @@ export function InventoryView({
                       <td className="py-2.5 px-4 font-semibold">{isAr ? p.tradeNameAr : p.tradeNameEn}</td>
                       <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{p.sku}</td>
                       <td className="py-2.5 px-4 font-mono tabular-nums text-end">{prodBatches.length}</td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{totalQty}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">
+                        <div>{totalQty}</div>
+                        {hasMultiLevelPackaging(p) && (
+                          <div className="text-[10px] font-sans font-normal text-[var(--text-muted)]">
+                            {formatStockBreakdown(totalQty, p, language)}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-2.5 px-4 font-mono tabular-nums text-end text-[var(--text-muted)]">{p.reorderLevel}</td>
                       <td className="py-2.5 px-4">
                         <span className={`inline-flex px-2 py-0.5 rounded border text-[11px] font-semibold ${totalQty === 0 ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/25' : isLow ? 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25' : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'}`}>
@@ -1031,7 +1115,14 @@ export function InventoryView({
                         <td className={`py-2.5 px-4 font-mono tabular-nums text-end font-semibold ${critical ? 'text-[#DC2626]' : 'text-[#D97706]'}`}>
                           {isAr ? `${left} يوم` : `${left} days`}
                         </td>
-                        <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{b.qty}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">
+                          <div>{b.qty}</div>
+                          {hasMultiLevelPackaging(prod) && (
+                            <div className="text-[10px] font-sans font-normal text-[var(--text-muted)]">
+                              {formatStockBreakdown(b.qty, prod, language)}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2.5 px-4">
                           <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${critical ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/25' : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'}`}>
                             <AlertTriangle className="w-3 h-3" />
@@ -1091,7 +1182,14 @@ export function InventoryView({
                         <td className="py-2.5 px-4 font-semibold">{isAr ? prod?.tradeNameAr : prod?.tradeNameEn}</td>
                         <td className="py-2.5 px-4 font-mono" dir="ltr">{b.lotNumber}</td>
                         <td className="py-2.5 px-4 font-mono tabular-nums text-[#DC2626] font-semibold" dir="ltr">{b.expiryDate}</td>
-                        <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{b.qty}</td>
+                        <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">
+                          <div>{b.qty}</div>
+                          {hasMultiLevelPackaging(prod) && (
+                            <div className="text-[10px] font-sans font-normal text-[var(--text-muted)]">
+                              {formatStockBreakdown(b.qty, prod, language)}
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2.5 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
                           {canEditExpiry && (
                             <button
@@ -1145,7 +1243,14 @@ export function InventoryView({
                     <tr key={product.id} className="hover:bg-[var(--surface-subtle)]">
                       <td className="py-2.5 px-4 font-semibold">{isAr ? product.tradeNameAr : product.tradeNameEn}</td>
                       <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]" dir="ltr">{product.sku}</td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{availableQty}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">
+                        <div>{availableQty}</div>
+                        {hasMultiLevelPackaging(product) && (
+                          <div className="text-[10px] font-sans font-normal text-[var(--text-muted)]">
+                            {formatStockBreakdown(availableQty, product, language)}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-2.5 px-4 font-mono tabular-nums text-end text-[var(--text-muted)]">{product.reorderLevel}</td>
                       <td className="py-2.5 px-4">
                         <span className={`inline-flex px-2 py-0.5 rounded border text-[11px] font-semibold ${availableQty === 0 ? 'bg-rose-500/10 text-rose-700 dark:text-rose-300 border-rose-500/25' : 'bg-amber-500/10 text-amber-700 dark:text-amber-300 border-amber-500/25'}`}>
@@ -1204,7 +1309,14 @@ export function InventoryView({
                       <td className={`py-2.5 px-4 font-mono tabular-nums ${isExpired ? 'text-[#DC2626] font-semibold' : d <= EXPIRY_WARN_DAYS ? 'text-[#D97706]' : 'text-[var(--text-secondary)]'}`} dir="ltr">
                         {b.expiryDate} ({d}d){isExpired ? (isAr ? ' · منتهية' : ' · EXPIRED') : ''}
                       </td>
-                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">{b.qty}</td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold">
+                        <div>{b.qty}</div>
+                        {hasMultiLevelPackaging(prod) && (
+                          <div className="text-[10px] font-sans font-normal text-[var(--text-muted)]">
+                            {formatStockBreakdown(b.qty, prod, language)}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-2.5 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
                         {canEditExpiry && (
                           <button
@@ -1255,9 +1367,21 @@ export function InventoryView({
                     <td className="py-2.5 px-4 font-mono">{m.type}</td>
                     <td className="py-2.5 px-4 font-mono" dir="ltr">{m.refDoc}</td>
                     <td className={`py-2.5 px-4 font-mono tabular-nums text-end font-semibold ${m.qtyDelta < 0 ? 'text-[#DC2626]' : 'text-[#16A34A]'}`} dir="ltr">
-                      {m.qtyDelta > 0 ? `+${m.qtyDelta}` : m.qtyDelta}
+                      <div>{m.qtyDelta > 0 ? `+${m.qtyDelta}` : m.qtyDelta}</div>
+                      {m.unitName && m.unitQty && (m.conversionFactor ?? 1) > 1 && (
+                        <div className="text-[10px] font-sans font-normal text-[var(--text-muted)]">
+                          {m.unitQty} {m.unitName} (×{m.conversionFactor})
+                        </div>
+                      )}
                     </td>
-                    <td className="py-2.5 px-4 text-[var(--text-secondary)]">{m.note}</td>
+                    <td className="py-2.5 px-4 text-[var(--text-secondary)]">
+                      {m.note}
+                      {m.unitName && (m.conversionFactor ?? 1) > 1 && (
+                        <span className="ms-1 text-[10px] text-[var(--text-muted)]">
+                          [{getUnitDisplayName({ name: m.unitName, nameAr: m.unitName }, language)}]
+                        </span>
+                      )}
+                    </td>
                     <td className="py-2.5 px-4 font-mono text-[var(--text-muted)]">{m.createdBy}</td>
                   </tr>
                 ))}

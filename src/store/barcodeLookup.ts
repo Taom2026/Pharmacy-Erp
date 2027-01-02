@@ -8,9 +8,14 @@ export interface BarcodeLookupResult {
   matches?: Product[];
   matchedBy?: 'barcode' | 'alt_barcode' | 'package_unit' | 'internal_code' | 'sku';
   matchedUnit?: {
+    id?: string;
     name: string;
+    nameAr?: string;
     multiplier: number;
+    purchasePriceMinor?: number;
     salePriceMinor: number;
+    isSellable?: boolean;
+    isPurchasable?: boolean;
   };
 }
 
@@ -63,9 +68,14 @@ export function lookupProductByBarcode(
           product: p,
           matchedBy: 'package_unit',
           matchedUnit: {
+            id: unitMatch.id,
             name: unitMatch.name,
+            nameAr: unitMatch.nameAr,
             multiplier: unitMatch.multiplier,
+            purchasePriceMinor: unitMatch.purchasePriceMinor,
             salePriceMinor: unitMatch.salePriceMinor,
+            isSellable: unitMatch.isSellable,
+            isPurchasable: unitMatch.isPurchasable,
           },
         });
         continue;
@@ -90,6 +100,7 @@ export function lookupProductByBarcode(
       product: matches[0].product,
       matches: matches.map((m) => m.product),
       matchedBy: matches[0].matchedBy,
+      matchedUnit: matches[0].matchedUnit,
     };
   }
   return {

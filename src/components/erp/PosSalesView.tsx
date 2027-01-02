@@ -51,13 +51,24 @@ import {
 import {
   computePosPaymentSummary,
   filterPosProducts,
+  getCartLineKey,
   getEarliestValidExpiry,
   getExpiredStock,
+  getReservedBaseQtyForProduct,
   getSellableStock,
   moveSearchHighlightIndex,
   PosCartItem,
   validatePosCartQuantity,
 } from '../../store/posViewHelper';
+import {
+  findProductUnit,
+  formatStockBreakdown,
+  getAvailableInUnit,
+  getAvailableUnitsForProduct,
+  getUnitDisplayName,
+  hasMultiLevelPackaging,
+  resolveProductDefaultUnit,
+} from '../../store/packagingUnitsHelper';
 import { buildReceiptPrintData } from '../../store/receiptDataBuilder';
 import {
   BeneficiaryType,
@@ -226,59 +237,169 @@ export function PosSalesView({
   }, [query, filteredProducts.length]);
 
   const addToCart = useCallback(
-    (productId: string): boolean => {
+    (productId: string, overrideUnitId?: string): boolean => {
       setError(null);
       const prod = products.find((p) => p.id === productId);
-      const sellable = getAvailable(productId);
-      const expQty = getExpiredQty(productId);
-      const currentQty = cart.find((i) => i.productId === productId)?.qty ?? 0;
-      const check = validatePosCartQuantity(prod, currentQty + 1, sellable, expQty);
+      if (!prod) return false;
+      const sellableBase = getAvailable(productId);
+      const expQtyBase = getExpiredQty(productId);
+      const unitObj = overrideUnitId
+        ? findProductUnit(prod, overrideUnitId) ?? resolveProductDefaultUnit(prod, 'sale')
+        : resolveProductDefaultUnit(prod, 'sale');
+      const unitId = hasMultiLevelPackaging(prod) ? unitObj.id : undefined;
+      const factor = Math.max(1, unitObj.multiplier);
+      const unitName = getUnitDisplayName(unitObj, language);
+      const unitSalePriceMinor = unitObj.salePriceMinor;
+      const lineKey = getCartLineKey(productId, unitId);
+
+      const currentLineQty = cart.find((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey)?.qty ?? 0;
+      const reservedOtherBase = getReservedBaseQtyForProduct(cart, productId, lineKey);
+      const availableBaseForLine = Math.max(0, sellableBase - reservedOtherBase);
+      const availableInUnit = getAvailableInUnit(availableBaseForLine, factor);
+
+      const check = validatePosCartQuantity(prod, currentLineQty + 1, availableInUnit, getAvailableInUnit(expQtyBase, factor));
       if (!check.ok) {
-        setError(isAr ? (check.errorAr ?? 'الكمية غير متوفرة.') : (check.errorEn ?? 'Insufficient stock.'));
+        if (hasMultiLevelPackaging(prod) && sellableBase > reservedOtherBase) {
+          setError(
+            isAr
+              ? `المتبقي من المخزون لا يكفي لإضافة ${unitName} إضافي (المتاح بالوحدة الصغرى: ${sellableBase - reservedOtherBase}).`
+              : `Remaining stock cannot cover another ${unitName} (${sellableBase - reservedOtherBase} base units left).`,
+          );
+        } else {
+          setError(isAr ? (check.errorAr ?? 'الكمية غير متوفرة.') : (check.errorEn ?? 'Insufficient stock.'));
+        }
         return false;
       }
+
       setCart((prev) => {
-        const existing = prev.find((i) => i.productId === productId);
+        const existing = prev.find((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey);
         if (existing) {
-          return prev.map((i) => (i.productId === productId ? { ...i, qty: i.qty + 1 } : i));
+          return prev.map((i) =>
+            (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey
+              ? { ...i, qty: i.qty + 1 }
+              : i,
+          );
         }
-        return [...prev, { productId, qty: 1 }];
+        return [
+          ...prev,
+          {
+            lineKey,
+            productId,
+            qty: 1,
+            unitId,
+            unitName,
+            conversionFactor: factor,
+            unitSalePriceMinor,
+          },
+        ];
       });
-      setSelectedCartProductId(productId);
+      setSelectedCartProductId(lineKey);
       setConfirmRemoveId(null);
       return true;
     },
-    [products, cart, getAvailable, getExpiredQty, isAr],
+    [products, cart, getAvailable, getExpiredQty, isAr, language],
   );
 
   const setItemQtyDirect = useCallback(
-    (productId: string, rawQty: number) => {
-      const prod = products.find((p) => p.id === productId);
-      const sellable = getAvailable(productId);
-      const expQty = getExpiredQty(productId);
-      const check = validatePosCartQuantity(prod, rawQty, sellable, expQty);
+    (lineKey: string, rawQty: number) => {
+      const target = cart.find((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey);
+      if (!target) return;
+      const prod = products.find((p) => p.id === target.productId);
+      const factor = Math.max(1, target.conversionFactor ?? 1);
+      const sellableBase = getAvailable(target.productId);
+      const reservedOtherBase = getReservedBaseQtyForProduct(cart, target.productId, lineKey);
+      const maxInUnit = getAvailableInUnit(Math.max(0, sellableBase - reservedOtherBase), factor);
+      const expInUnit = getAvailableInUnit(getExpiredQty(target.productId), factor);
+      const check = validatePosCartQuantity(prod, rawQty, maxInUnit, expInUnit);
       if (!check.ok) {
         setError(isAr ? (check.errorAr ?? 'الكمية غير صالحة.') : (check.errorEn ?? 'Invalid quantity.'));
         return;
       }
       setError(null);
-      setCart((prev) => prev.map((i) => (i.productId === productId ? { ...i, qty: check.qty } : i)));
-      setSelectedCartProductId(productId);
+      setCart((prev) =>
+        prev.map((i) =>
+          (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey
+            ? { ...i, qty: check.qty }
+            : i,
+        ),
+      );
+      setSelectedCartProductId(lineKey);
     },
-    [products, getAvailable, getExpiredQty, isAr],
+    [cart, products, getAvailable, getExpiredQty, isAr],
   );
 
   const stepItemQty = useCallback(
-    (productId: string, delta: number) => {
-      const existing = cart.find((i) => i.productId === productId);
+    (lineKey: string, delta: number) => {
+      const existing = cart.find((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey);
       if (!existing) return;
       if (delta < 0 && existing.qty <= 1) {
-        setConfirmRemoveId(productId);
+        setConfirmRemoveId(lineKey);
         return;
       }
-      setItemQtyDirect(productId, existing.qty + delta);
+      setItemQtyDirect(lineKey, existing.qty + delta);
     },
     [cart, setItemQtyDirect],
+  );
+
+  const changeCartItemUnit = useCallback(
+    (currentLineKey: string, nextUnitId: string) => {
+      const current = cart.find((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === currentLineKey);
+      if (!current) return;
+      const prod = products.find((p) => p.id === current.productId);
+      if (!prod) return;
+      const nextUnit = findProductUnit(prod, nextUnitId);
+      if (!nextUnit) return;
+      const nextKey = getCartLineKey(prod.id, nextUnit.id);
+      if (nextKey === currentLineKey) return;
+
+      const sellableBase = getAvailable(prod.id);
+      const existingTarget = cart.find((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === nextKey);
+      const reservedOtherBase = cart.reduce((sum, item) => {
+        if (item.productId !== prod.id) return sum;
+        const k = item.lineKey ?? getCartLineKey(item.productId, item.unitId);
+        if (k === currentLineKey || k === nextKey) return sum;
+        return sum + Math.max(0, item.qty) * Math.max(1, item.conversionFactor ?? 1);
+      }, 0);
+      const desiredQty = current.qty + (existingTarget?.qty ?? 0);
+      const neededBase = desiredQty * Math.max(1, nextUnit.multiplier);
+      if (neededBase + reservedOtherBase > sellableBase) {
+        const unitLabel = getUnitDisplayName(nextUnit, language);
+        const maxAvail = getAvailableInUnit(Math.max(0, sellableBase - reservedOtherBase), nextUnit.multiplier);
+        setError(
+          isAr
+            ? `المخزون المتاح لا يكفي لـ ${desiredQty} ${unitLabel} (الحد الأقصى المتاح: ${maxAvail}).`
+            : `Insufficient stock for ${desiredQty} ${unitLabel} (max available: ${maxAvail}).`,
+        );
+        return;
+      }
+
+      setError(null);
+      setCart((prev) => {
+        if (existingTarget) {
+          return prev
+            .filter((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) !== currentLineKey)
+            .map((i) =>
+              (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === nextKey
+                ? { ...i, qty: desiredQty }
+                : i,
+            );
+        }
+        return prev.map((i) =>
+          (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === currentLineKey
+            ? {
+                ...i,
+                lineKey: nextKey,
+                unitId: nextUnit.id,
+                unitName: getUnitDisplayName(nextUnit, language),
+                conversionFactor: nextUnit.multiplier,
+                unitSalePriceMinor: nextUnit.salePriceMinor,
+              }
+            : i,
+        );
+      });
+      setSelectedCartProductId(nextKey);
+    },
+    [cart, products, getAvailable, isAr, language],
   );
 
   const runReceiptPrint = useCallback(
@@ -366,10 +487,26 @@ export function PosSalesView({
         setError(null);
       }
 
-      const sellable = getAvailable(matchedProduct.id);
-      const expQty = getExpiredQty(matchedProduct.id);
-      const currentQty = cart.find((i) => i.productId === matchedProduct.id)?.qty ?? 0;
-      const check = validatePosCartQuantity(matchedProduct, currentQty + 1, sellable, expQty);
+      const matchedUnit = result.matchedUnit
+        ? findProductUnit(matchedProduct, result.matchedUnit.id, result.matchedUnit.name)
+        : undefined;
+      const effectiveUnit = matchedUnit ?? resolveProductDefaultUnit(matchedProduct, 'sale');
+      const unitId = hasMultiLevelPackaging(matchedProduct) ? effectiveUnit.id : undefined;
+      const factor = Math.max(1, effectiveUnit.multiplier);
+      const unitName = getUnitDisplayName(effectiveUnit, language);
+      const lineKey = getCartLineKey(matchedProduct.id, unitId);
+
+      const sellableBase = getAvailable(matchedProduct.id);
+      const expQtyBase = getExpiredQty(matchedProduct.id);
+      const currentQty = cart.find((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey)?.qty ?? 0;
+      const reservedOtherBase = getReservedBaseQtyForProduct(cart, matchedProduct.id, lineKey);
+      const maxInUnit = getAvailableInUnit(Math.max(0, sellableBase - reservedOtherBase), factor);
+      const check = validatePosCartQuantity(
+        matchedProduct,
+        currentQty + 1,
+        maxInUnit,
+        getAvailableInUnit(expQtyBase, factor),
+      );
       if (!check.ok) {
         playScannerBeep('error', updatedHw.scanner.soundEnabled);
         setError(isAr ? (check.errorAr ?? 'مخزون غير كافٍ.') : (check.errorEn ?? 'Insufficient stock.'));
@@ -382,28 +519,46 @@ export function PosSalesView({
       }
 
       setCart((prev) => {
-        const existing = prev.find((i) => i.productId === matchedProduct.id);
+        const existing = prev.find((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey);
         if (existing) {
-          return prev.map((i) => (i.productId === matchedProduct.id ? { ...i, qty: i.qty + 1 } : i));
+          return prev.map((i) =>
+            (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) === lineKey
+              ? { ...i, qty: i.qty + 1 }
+              : i,
+          );
         }
-        return [...prev, { productId: matchedProduct.id, qty: 1 }];
+        return [
+          ...prev,
+          {
+            lineKey,
+            productId: matchedProduct.id,
+            qty: 1,
+            unitId,
+            unitName,
+            conversionFactor: factor,
+            unitSalePriceMinor: effectiveUnit.salePriceMinor,
+          },
+        ];
       });
-      setSelectedCartProductId(matchedProduct.id);
+      setSelectedCartProductId(lineKey);
       playScannerBeep('ok', updatedHw.scanner.soundEnabled);
       setLastScanBadge({
         barcode: result.barcode,
         status: 'ok',
-        label: isAr ? matchedProduct.tradeNameAr : matchedProduct.tradeNameEn,
+        label: hasMultiLevelPackaging(matchedProduct)
+          ? `${isAr ? matchedProduct.tradeNameAr : matchedProduct.tradeNameEn} (${unitName})`
+          : (isAr ? matchedProduct.tradeNameAr : matchedProduct.tradeNameEn),
       });
     },
-    [products, cart, isAr, getAvailable, getExpiredQty],
+    [products, cart, isAr, language, getAvailable, getExpiredQty],
   );
 
   // Totals & Medical Contract calculations (preserving 100% of existing business logic)
   const cartTotalUnits = cart.reduce((s, item) => s + item.qty, 0);
   const cartSubtotalMinor = cart.reduce((sum, item) => {
     const p = products.find((x) => x.id === item.productId);
-    return sum + (p ? p.salePriceMinor * item.qty : 0);
+    const unitPrice = item.unitSalePriceMinor ?? p?.salePriceMinor ?? 0;
+    return sum + unitPrice * item.qty;
   }, 0);
 
   const requestedDiscountMinor = discountInput.trim() === '' ? 0 : (parseDecimalToMinor(discountInput) ?? 0);
@@ -426,7 +581,8 @@ export function PosSalesView({
         : undefined;
     const lineCats = cart.map((item) => {
       const p = products.find((x) => x.id === item.productId);
-      return { category: p?.category, lineTotalMinor: (p?.salePriceMinor ?? 0) * item.qty };
+      const unitPrice = item.unitSalePriceMinor ?? p?.salePriceMinor ?? 0;
+      return { category: p?.category, lineTotalMinor: unitPrice * item.qty };
     });
     return calculateContractInvoice({
       institution: selectedInst,
@@ -586,7 +742,14 @@ export function PosSalesView({
         bankId: !mixedMode && paymentMethod === 'bank' ? selectedBankId : null,
         bankReferenceNo: !mixedMode && paymentMethod === 'bank' ? bankReferenceNo : null,
         payments: splitsPayload,
-        items: cart,
+        items: cart.map((item) => ({
+          productId: item.productId,
+          qty: item.qty,
+          unitId: item.unitId,
+          unitName: item.unitName,
+          conversionFactor: item.conversionFactor,
+          unitSalePriceMinor: item.unitSalePriceMinor,
+        })),
         invoiceType,
         requestedDiscountMinor,
         notes: invoiceNotes,
@@ -948,6 +1111,8 @@ export function PosSalesView({
                   {filteredProducts.map((p, idx) => {
                     const avail = getAvailable(p.id);
                     const isActive = idx === highlightedIdx;
+                    const defaultSale = resolveProductDefaultUnit(p, 'sale');
+                    const hasPkg = hasMultiLevelPackaging(p);
                     return (
                       <button
                         key={p.id}
@@ -966,13 +1131,20 @@ export function PosSalesView({
                             : 'hover:bg-[var(--surface-subtle)]'
                         }`}
                       >
-                        <div className="min-w-0 flex items-baseline gap-2 flex-wrap">
-                          <span className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                            {isAr ? p.tradeNameAr : p.tradeNameEn}
-                          </span>
-                          {p.dosageStrength && (
-                            <span className="text-xs text-[var(--text-muted)] font-mono" dir="ltr">
-                              {p.dosageStrength}
+                        <div className="min-w-0 flex flex-col">
+                          <div className="flex items-baseline gap-2 flex-wrap">
+                            <span className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                              {isAr ? p.tradeNameAr : p.tradeNameEn}
+                            </span>
+                            {p.dosageStrength && (
+                              <span className="text-xs text-[var(--text-muted)] font-mono" dir="ltr">
+                                {p.dosageStrength}
+                              </span>
+                            )}
+                          </div>
+                          {hasPkg && (
+                            <span className="text-[11px] text-[var(--text-muted)]">
+                              {formatStockBreakdown(avail, p, language)}
                             </span>
                           )}
                         </div>
@@ -982,13 +1154,15 @@ export function PosSalesView({
                               avail === 0 ? 'text-[#DC2626]' : 'text-[var(--text-secondary)]'
                             }`}
                           >
-                            {isAr ? `المتاح: ${avail}` : `Qty: ${avail}`}
+                            {hasPkg
+                              ? `${getAvailableInUnit(avail, defaultSale.multiplier)} ${getUnitDisplayName(defaultSale, language)}`
+                              : (isAr ? `المتاح: ${avail}` : `Qty: ${avail}`)}
                           </span>
                           <span
                             className="text-sm font-mono tabular-nums font-bold text-[var(--text-primary)] min-w-[78px] text-end"
                             dir="ltr"
                           >
-                            {formatMoneyMinor(p.salePriceMinor)}
+                            {formatMoneyMinor(defaultSale.salePriceMinor)}
                           </span>
                         </div>
                       </button>
@@ -1073,18 +1247,25 @@ export function PosSalesView({
                     {cart.map((item) => {
                       const p = products.find((x) => x.id === item.productId);
                       if (!p) return null;
-                      const isSelected = selectedCartProductId === item.productId;
-                      const isExpanded = Boolean(expandedCartIds[item.productId]);
-                      const isConfirmingRemove = confirmRemoveId === item.productId;
-                      const avail = getAvailable(p.id);
+                      const lineKey = item.lineKey ?? getCartLineKey(item.productId, item.unitId);
+                      const availableUnits = getAvailableUnitsForProduct(p, 'sale');
+                      const hasPkg = hasMultiLevelPackaging(p) && availableUnits.length > 1;
+                      const factor = Math.max(1, item.conversionFactor ?? 1);
+                      const unitPrice = item.unitSalePriceMinor ?? p.salePriceMinor;
+                      const sellableBase = getAvailable(p.id);
+                      const reservedOtherBase = getReservedBaseQtyForProduct(cart, p.id, lineKey);
+                      const maxInUnit = getAvailableInUnit(Math.max(0, sellableBase - reservedOtherBase), factor);
+                      const isSelected = selectedCartProductId === lineKey;
+                      const isExpanded = Boolean(expandedCartIds[lineKey]);
+                      const isConfirmingRemove = confirmRemoveId === lineKey;
                       const earliestExpiry = isExpanded
                         ? getEarliestValidExpiry(state.batches, orgId, branchId, p.id, todayIso)
                         : null;
 
                       return (
                         <tr
-                          key={item.productId}
-                          onClick={() => setSelectedCartProductId(item.productId)}
+                          key={lineKey}
+                          onClick={() => setSelectedCartProductId(lineKey)}
                           className={`transition-colors ${
                             isSelected
                               ? 'bg-[var(--accent-soft)]/70 shadow-[inset_3px_0_0_var(--accent)] rtl:shadow-[inset_-3px_0_0_var(--accent)]'
@@ -1099,7 +1280,7 @@ export function PosSalesView({
                                   e.stopPropagation();
                                   setExpandedCartIds((prev) => ({
                                     ...prev,
-                                    [item.productId]: !prev[item.productId],
+                                    [lineKey]: !prev[lineKey],
                                   }));
                                 }}
                                 aria-label={isAr ? 'عرض التفاصيل الإضافية' : 'Toggle details'}
@@ -1111,9 +1292,31 @@ export function PosSalesView({
                                   <ChevronDown className="w-3.5 h-3.5" />
                                 )}
                               </button>
-                              <span className="font-semibold text-[var(--text-primary)] leading-snug">
-                                {isAr ? p.tradeNameAr : p.tradeNameEn}
-                              </span>
+                              <div className="flex flex-col gap-1 min-w-0">
+                                <span className="font-semibold text-[var(--text-primary)] leading-snug">
+                                  {isAr ? p.tradeNameAr : p.tradeNameEn}
+                                </span>
+                                {hasPkg && (
+                                  <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                                    <select
+                                      value={item.unitId ?? availableUnits[0].id}
+                                      onChange={(e) => changeCartItemUnit(lineKey, e.target.value)}
+                                      aria-label={isAr ? 'وحدة البيع' : 'Selling Unit'}
+                                      className="h-6 px-1.5 rounded border border-[var(--border-hairline)] bg-[var(--surface)] text-[11px] font-medium text-[var(--accent)] cursor-pointer"
+                                    >
+                                      {availableUnits.map((u) => (
+                                        <option key={u.id} value={u.id}>
+                                          {getUnitDisplayName(u, language)}
+                                          {u.multiplier > 1 ? ` (×${u.multiplier})` : ''}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <span className="text-[10px] font-mono text-[var(--text-muted)]">
+                                      {isAr ? `متاح: ${maxInUnit}` : `Avail: ${maxInUnit}`}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
                             </div>
                             {isExpanded && (
                               <div className="mt-1.5 ps-5 text-xs text-[var(--text-muted)] flex flex-wrap gap-x-3 gap-y-1">
@@ -1127,7 +1330,9 @@ export function PosSalesView({
                                   {p.barcode}
                                 </span>
                                 <span>
-                                  {isAr ? `المتاح: ${avail}` : `Stock: ${avail}`}
+                                  {hasPkg
+                                    ? `${isAr ? 'إجمالي المتاح:' : 'Total Stock:'} ${formatStockBreakdown(sellableBase, p, language)}`
+                                    : (isAr ? `المتاح: ${sellableBase}` : `Stock: ${sellableBase}`)}
                                 </span>
                                 {earliestExpiry && (
                                   <span className="font-mono" dir="ltr">
@@ -1141,13 +1346,13 @@ export function PosSalesView({
                             )}
                           </td>
                           <td className="py-2.5 px-3 text-end font-mono tabular-nums text-xs text-[var(--text-secondary)] whitespace-nowrap" dir="ltr">
-                            {formatMoneyMinor(p.salePriceMinor)}
+                            {formatMoneyMinor(unitPrice)}
                           </td>
                           <td className="py-2.5 px-3 align-middle" onClick={(e) => e.stopPropagation()}>
                             <div className="inline-flex items-center justify-center gap-1 mx-auto">
                               <button
                                 type="button"
-                                onClick={() => stepItemQty(item.productId, -1)}
+                                onClick={() => stepItemQty(lineKey, -1)}
                                 aria-label={isAr ? 'إنقاص الكمية' : 'Decrease quantity'}
                                 className="h-8 w-8 rounded-md border border-[var(--border-hairline)] bg-[var(--surface)] hover:bg-[var(--surface-subtle)] flex items-center justify-center cursor-pointer"
                               >
@@ -1156,13 +1361,13 @@ export function PosSalesView({
                               <input
                                 type="number"
                                 min={1}
-                                max={avail}
+                                max={maxInUnit}
                                 step={1}
                                 value={item.qty}
                                 onChange={(e) => {
                                   const raw = Number(e.target.value);
                                   if (!Number.isFinite(raw) || raw < 1) return;
-                                  setItemQtyDirect(item.productId, Math.trunc(raw));
+                                  setItemQtyDirect(lineKey, Math.trunc(raw));
                                 }}
                                 aria-label={isAr ? 'كمية الصنف' : 'Item quantity'}
                                 className="h-8 w-12 px-1 text-center font-mono tabular-nums text-sm font-semibold rounded-md border border-[var(--border-hairline)] bg-[var(--surface)]"
@@ -1170,8 +1375,8 @@ export function PosSalesView({
                               />
                               <button
                                 type="button"
-                                onClick={() => stepItemQty(item.productId, 1)}
-                                disabled={item.qty >= avail}
+                                onClick={() => stepItemQty(lineKey, 1)}
+                                disabled={item.qty >= maxInUnit}
                                 aria-label={isAr ? 'زيادة الكمية' : 'Increase quantity'}
                                 className="h-8 w-8 rounded-md border border-[var(--border-hairline)] bg-[var(--surface)] hover:bg-[var(--surface-subtle)] disabled:opacity-40 flex items-center justify-center cursor-pointer"
                               >
@@ -1180,7 +1385,7 @@ export function PosSalesView({
                             </div>
                           </td>
                           <td className="py-2.5 px-3 text-end font-mono tabular-nums font-bold text-[var(--text-primary)] whitespace-nowrap" dir="ltr">
-                            {formatMoneyMinor(p.salePriceMinor * item.qty)}
+                            {formatMoneyMinor(unitPrice * item.qty)}
                           </td>
                           <td className="py-2.5 px-3 text-end whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                             {isConfirmingRemove ? (
@@ -1188,8 +1393,10 @@ export function PosSalesView({
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setCart((prev) => prev.filter((i) => i.productId !== item.productId));
-                                    if (selectedCartProductId === item.productId) setSelectedCartProductId(null);
+                                    setCart((prev) =>
+                                      prev.filter((i) => (i.lineKey ?? getCartLineKey(i.productId, i.unitId)) !== lineKey),
+                                    );
+                                    if (selectedCartProductId === lineKey) setSelectedCartProductId(null);
                                     setConfirmRemoveId(null);
                                     setError(null);
                                   }}
@@ -1208,7 +1415,7 @@ export function PosSalesView({
                             ) : (
                               <button
                                 type="button"
-                                onClick={() => setConfirmRemoveId(item.productId)}
+                                onClick={() => setConfirmRemoveId(lineKey)}
                                 aria-label={isAr ? 'إزالة الدواء من السلة' : 'Remove medicine from cart'}
                                 className="h-8 w-8 rounded-md text-[var(--text-muted)] hover:text-[#DC2626] hover:bg-[#DC2626]/10 inline-flex items-center justify-center cursor-pointer"
                               >

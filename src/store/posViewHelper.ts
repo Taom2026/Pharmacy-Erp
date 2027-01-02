@@ -1,8 +1,36 @@
 import { InventoryBatch, Product } from '../types/erp';
 
 export interface PosCartItem {
+  /** Unique cart line identifier (allows same medicine in multiple packaging units on one invoice). */
+  lineKey?: string;
   productId: string;
+  /** Quantity in the selected packaging unit (or base units if no packaging unit is configured). */
   qty: number;
+  unitId?: string;
+  unitName?: string;
+  conversionFactor?: number;
+  unitSalePriceMinor?: number;
+}
+
+export function getCartLineKey(productId: string, unitId?: string): string {
+  return `${productId}::${unitId?.trim() || 'base'}`;
+}
+
+/**
+ * Computes total base stock units reserved in the cart for a given product across all packaging lines.
+ */
+export function getReservedBaseQtyForProduct(
+  cart: PosCartItem[],
+  productId: string,
+  excludeLineKey?: string,
+): number {
+  return cart.reduce((sum, item) => {
+    if (item.productId !== productId) return sum;
+    const key = item.lineKey ?? getCartLineKey(item.productId, item.unitId);
+    if (excludeLineKey && key === excludeLineKey) return sum;
+    const factor = Math.max(1, Math.trunc(item.conversionFactor ?? 1));
+    return sum + Math.max(0, Math.trunc(item.qty)) * factor;
+  }, 0);
 }
 
 /**
@@ -86,6 +114,7 @@ export function filterPosProducts(products: Product[], rawQuery: string): Produc
       (p.dosageStrength ?? '').toLowerCase().includes(q) ||
       p.barcode.toLowerCase().includes(q) ||
       (p.altBarcodes ?? []).some((b) => b.toLowerCase().includes(q)) ||
+      (p.packageUnits ?? []).some((u) => u.barcode && u.barcode.toLowerCase().includes(q)) ||
       (p.internalCode ?? '').toLowerCase().includes(q) ||
       p.genericName.toLowerCase().includes(q),
   );

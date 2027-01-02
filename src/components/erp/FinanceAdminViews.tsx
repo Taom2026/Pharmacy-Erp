@@ -124,7 +124,7 @@ export function PurchasingView({
                     onClick={() =>
                       generateCsvDownload(
                         'purchase_invoices.csv',
-                        ['Invoice No', 'Supplier', 'Product', 'Lot', 'Expiry', 'Qty', 'Total SDG', 'Method'],
+                        ['Invoice No', 'Supplier', 'Product', 'Lot', 'Expiry', 'Qty (Base)', 'Purchase Unit', 'Purchase Qty', 'Total SDG', 'Method'],
                         visiblePurchases.map((pur) => [
                           pur.invoiceNo,
                           suppliers.find((s) => s.id === pur.supplierId)?.name ?? pur.supplierId,
@@ -132,6 +132,8 @@ export function PurchasingView({
                           pur.lotNumber,
                           pur.expiryDate,
                           pur.qty,
+                          pur.unitName ?? '',
+                          pur.purchaseUnitQty ?? pur.qty,
                           (pur.totalMinor / 100).toFixed(2),
                           pur.paymentMethod,
                         ])
@@ -168,7 +170,12 @@ export function PurchasingView({
                             <td className="py-2.5 px-4 font-mono font-semibold" dir="ltr">{pur.invoiceNo}</td>
                             <td className="py-2.5 px-4">{supName}</td>
                             <td className="py-2.5 px-4 font-mono text-[var(--text-secondary)]" dir="ltr">{pur.lotNumber} · {pur.expiryDate}</td>
-                            <td className="py-2.5 px-4 font-mono tabular-nums text-end">{pur.qty}</td>
+                            <td className="py-2.5 px-4 font-mono tabular-nums text-end">
+                              <div>{pur.purchaseUnitQty && pur.unitName && (pur.conversionFactor ?? 1) > 1 ? `${pur.purchaseUnitQty} ${pur.unitName}` : pur.qty}</div>
+                              {pur.purchaseUnitQty && pur.unitName && (pur.conversionFactor ?? 1) > 1 && (
+                                <div className="text-[10px] text-[var(--text-muted)]">({pur.qty} {isAr ? 'وحدة صغرى' : 'base'})</div>
+                              )}
+                            </td>
                             <td className="py-2.5 px-4 font-mono tabular-nums text-end font-semibold" dir="ltr">{formatMoneyMinor(pur.totalMinor)}</td>
                             <td className="py-2.5 px-4 text-end whitespace-nowrap space-x-3 rtl:space-x-reverse">
                               <button
@@ -233,7 +240,14 @@ export function PurchasingView({
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'المورد:' : 'Supplier:'}</span><span className="font-semibold">{suppliers.find((s) => s.id === printed.supplierId)?.name}</span></div>
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'الصنف:' : 'Medicine:'}</span><span className="font-semibold">{(() => { const p = products.find((x) => x.id === printed.productId); return p ? (isAr ? p.tradeNameAr : p.tradeNameEn) : printed.productId; })()}</span></div>
                     <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'التشغيلة / الصلاحية:' : 'Lot / Expiry:'}</span><span className="font-mono" dir="ltr">{printed.lotNumber} · {printed.expiryDate}</span></div>
-                    <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'الكمية × التكلفة:' : 'Qty × Unit Cost:'}</span><span className="font-mono" dir="ltr">{printed.qty} × {formatMoneyMinor(printed.unitCostMinor)}</span></div>
+                    <div className="flex justify-between">
+                      <span className="text-[var(--text-muted)]">{isAr ? 'الكمية × التكلفة:' : 'Qty × Unit Cost:'}</span>
+                      <span className="font-mono" dir="ltr">
+                        {printed.purchaseUnitQty && printed.unitName && (printed.conversionFactor ?? 1) > 1
+                          ? `${printed.purchaseUnitQty} ${printed.unitName} (${printed.qty} base) × ${formatMoneyMinor(printed.purchaseUnitCostMinor ?? printed.unitCostMinor)}`
+                          : `${printed.qty} × ${formatMoneyMinor(printed.unitCostMinor)}`}
+                      </span>
+                    </div>
                     {(printed.discountMinor ?? 0) > 0 && (
                       <div className="flex justify-between"><span className="text-[var(--text-muted)]">{isAr ? 'الخصم:' : 'Discount:'}</span><span className="font-mono" dir="ltr">{formatMoneyMinor(printed.discountMinor ?? 0)}</span></div>
                     )}

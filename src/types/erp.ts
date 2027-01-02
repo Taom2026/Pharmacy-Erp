@@ -212,6 +212,33 @@ export interface Employee {
   lastLoginAt?: string | null;
 }
 
+export interface PackagingUnitConfig {
+  /** Stable identifier within the product (e.g. 'unit-carton', 'unit-strip', 'unit-tablet'). */
+  id?: string;
+  /** Primary/English display name (e.g. 'Carton', 'Strip', 'Tablet'). */
+  name: string;
+  /** Optional Arabic display name (e.g. 'كرتونة', 'شريط', 'حبة'). */
+  nameAr?: string;
+  /** How many of the next smaller packaging unit are inside 1 of this unit (>= 1). Smallest = 1. */
+  containsCount?: number;
+  /** Total count of the smallest base stock-tracking unit inside 1 of this unit (derived). */
+  multiplier: number;
+  /** Optional unique barcode assigned directly to this packaging unit. */
+  barcode: string;
+  /** Purchase cost per 1 of this packaging unit in integer minor units (piasters). */
+  purchasePriceMinor?: number;
+  /** Selling price per 1 of this packaging unit in integer minor units (piasters). */
+  salePriceMinor: number;
+  /** True when the administrator manually overrode the purchase price. */
+  purchasePriceOverridden?: boolean;
+  /** True when the administrator manually overrode the selling price. */
+  salePriceOverridden?: boolean;
+  /** Whether this unit is available for selection in POS sales (defaults to true). */
+  isSellable?: boolean;
+  /** Whether this unit is available for selection in purchasing (defaults to true). */
+  isPurchasable?: boolean;
+}
+
 export interface Product {
   id: string;
   orgId: string;
@@ -226,13 +253,14 @@ export interface Product {
   altBarcodes?: string[];
   /** Optional internal pharmacy lookup code. */
   internalCode?: string;
-  /** Optional package/selling units with dedicated barcodes and prices. */
-  packageUnits?: {
-    name: string;
-    barcode: string;
-    multiplier: number;
-    salePriceMinor: number;
-  }[];
+  /** Optional smallest stock-tracking unit name (e.g. 'Tablet', 'حبة'). */
+  baseUnitName?: string;
+  /** Optional default unit ID used in purchasing forms. */
+  defaultPurchaseUnitId?: string;
+  /** Optional default unit ID used in POS sales. */
+  defaultSaleUnitId?: string;
+  /** Optional package/selling units ordered largest -> smallest, with dedicated barcodes and prices. */
+  packageUnits?: PackagingUnitConfig[];
   /** Optional dosage strength or concentration (e.g. 500mg). */
   dosageStrength?: string;
   /** Optional dosage form (e.g. Tablet, Syrup, Injection). */
@@ -291,6 +319,10 @@ export interface StockMovement {
   note: string;
   createdBy: string;
   createdAt: string;
+  /** Optional packaging unit metadata captured at transaction time (qtyDelta is always base units). */
+  unitName?: string;
+  unitQty?: number;
+  conversionFactor?: number;
 }
 
 export interface Supplier {
@@ -364,6 +396,12 @@ export interface PurchaseInvoice {
   notes?: string;
   createdBy?: string;
   idempotencyKey?: string;
+  /** Original purchase packaging unit snapshot (qty & unitCostMinor remain normalized to base unit). */
+  unitId?: string;
+  unitName?: string;
+  purchaseUnitQty?: number;
+  purchaseUnitCostMinor?: number;
+  conversionFactor?: number;
 }
 
 export interface SaleInvoiceLine {
@@ -371,10 +409,19 @@ export interface SaleInvoiceLine {
   productName: string;
   batchId: string;
   lotNumber: string;
+  /** Deducted quantity in the medicine's smallest base stock-tracking unit. */
   qty: number;
+  /** Unit price per base unit (for legacy compatibility). */
   unitPriceMinor: number;
+  /** Batch cost per base unit. */
   unitCostMinor: number;
   lineTotalMinor: number;
+  /** Original packaging unit snapshot captured at sale time. */
+  unitId?: string;
+  unitName?: string;
+  unitQty?: number;
+  conversionFactor?: number;
+  unitSalePriceMinor?: number;
 }
 
 export type InvoicePaymentMethod = 'cash' | 'bank' | 'credit';
@@ -760,6 +807,10 @@ export interface PurchaseReturn {
   journalEntryId: string;
   createdBy: string;
   createdAt: string;
+  /** Original purchase packaging unit snapshot retained for audit clarity. */
+  unitName?: string;
+  unitQty?: number;
+  conversionFactor?: number;
 }
 
 export interface PaymentVoucher {
