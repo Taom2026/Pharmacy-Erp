@@ -199,7 +199,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add src-tauri/tauri.conf.json src-tauri/Cargo.toml src/store/updaterStore.ts src/store/brandingStore.ts services/cloud-api/package.json services/cloud-api/src/modules/health/health.controller.ts index.html docs/HARDWARE_SETUP_GUIDE.md
+          git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src/store/updaterStore.ts src/store/brandingStore.ts services/cloud-api/package.json services/cloud-api/src/modules/health/health.controller.ts index.html docs/HARDWARE_SETUP_GUIDE.md
           if ! git diff --cached --quiet; then
             git commit -m "chore(release): bump version to v${TARGET_VERSION} [auto-release]"
             git push origin HEAD:main || echo "::warning::Could not push version bump commit back to main (check branch protection rules)."

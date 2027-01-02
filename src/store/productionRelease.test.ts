@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   ensureInitialSystemAdmin,
   loadAllSystemAdmins,
@@ -36,9 +39,18 @@ function createMemoryStorage(): Storage {
   };
 }
 
-test('V1.0.0 official release version metadata is consistent', () => {
-  assert.equal(APP_VERSION, '1.0.0');
-  assert.equal(SYSTEM_BRAND.version, '1.0.0');
+test('release version metadata is valid SemVer (>= 1.0.0) and consistent across files', () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { version: string };
+  const tauriConf = JSON.parse(fs.readFileSync(path.join(repoRoot, 'src-tauri', 'tauri.conf.json'), 'utf8')) as { version: string };
+
+  assert.match(APP_VERSION, /^\d+\.\d+\.\d+$/);
+  const major = Number(APP_VERSION.split('.')[0]);
+  assert.ok(major >= 1, `Expected production release major version >= 1, got ${APP_VERSION}`);
+
+  assert.equal(SYSTEM_BRAND.version, APP_VERSION);
+  assert.equal(pkg.version, APP_VERSION);
+  assert.equal(tauriConf.version, APP_VERSION);
   assert.equal(SYSTEM_BRAND.releaseType, 'Official Stable Release');
   assert.equal(SYSTEM_BRAND.releaseChannel, 'Production');
 });
